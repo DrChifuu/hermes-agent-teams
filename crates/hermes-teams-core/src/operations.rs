@@ -813,6 +813,7 @@ impl TeamEngine {
                     let _ = discard_for_attempt(&self.store, team_id, member_name, Some(old_aid));
                 }
                 task.status = TaskStatus::Pending;
+                task.stop_work_timer(now);
                 task.assignee = None;
                 task.attempt_id = None;
                 task.reassigning = None;
@@ -932,6 +933,8 @@ impl TeamEngine {
             source_finding_ids: None,
             coverage_of: input.coverage_of,
             revisions: None,
+            active_since: None,
+            work_duration_ms: None,
             created_at: now,
             updated_at: now,
         };
@@ -1012,6 +1015,7 @@ impl TeamEngine {
 
         if let Some(task) = team.find_task_mut(&input.task_id) {
             task.status = TaskStatus::Pending;
+            task.stop_work_timer(now);
             task.assignee = Some(new_assignee.to_string());
             task.attempt = Some(next_attempt);
             task.attempt_id = None;
@@ -1132,6 +1136,11 @@ impl TeamEngine {
         let owner_name = task_snapshot.assignee.clone();
         if let Some(task) = team.find_task_mut(&input.task_id) {
             task.status = input.status;
+            if input.status.is_active() {
+                task.start_work_timer(now);
+            } else {
+                task.stop_work_timer(now);
+            }
             if let Some(out) = input.output {
                 task.output = Some(out);
             }
@@ -1469,6 +1478,7 @@ impl TeamEngine {
         for task in &mut team.tasks {
             if !task.status.is_terminal() {
                 task.status = TaskStatus::Cancelled;
+                task.stop_work_timer(now);
                 task.attempt_id = None;
                 task.updated_at = now;
             }
@@ -1657,6 +1667,7 @@ impl TeamEngine {
         for task in &mut team.tasks {
             if !task.status.is_terminal() {
                 task.status = TaskStatus::Cancelled;
+                task.stop_work_timer(now);
                 task.attempt_id = None;
                 task.updated_at = now;
             }
@@ -1889,6 +1900,8 @@ impl TeamEngine {
                 source_finding_ids: None,
                 coverage_of: row.coverage_of,
                 revisions: None,
+                active_since: None,
+                work_duration_ms: None,
                 created_at: now,
                 updated_at: now,
             };

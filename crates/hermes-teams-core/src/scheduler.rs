@@ -103,6 +103,7 @@ pub fn claim_task(
     task.assignee = Some(claimer.to_string());
     task.attempt = Some(next_attempt);
     task.attempt_id = Some(attempt_id.clone());
+    task.start_work_timer(now);
     task.updated_at = now;
     let claimed_task = task.clone();
 

@@ -126,6 +126,8 @@ pub fn validate_dependencies(existing: &[TeamTask], task_id: &str, deps: &[Strin
             source_finding_ids: None,
             coverage_of: None,
             revisions: None,
+            active_since: None,
+            work_duration_ms: None,
             created_at: 0,
             updated_at: 0,
         });

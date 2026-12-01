@@ -285,18 +285,47 @@
     return `${secs}s`;
   }
 
+  function isTaskActive(task) {
+    return !!task && (task.status === 'claimed' || task.status === 'in_progress');
+  }
+
+  function hasActiveWork(team) {
+    if (!team || team.phase === 'staged' || team.archived || team.halted) return false;
+    return (team.tasks || []).some((t) => isTaskActive(t));
+  }
+
+  function computeTaskWorkMs(task, team, now) {
+    if (!task) return 0;
+    const base = Number(task.workDurationMs || 0);
+    const active =
+      isTaskActive(task) &&
+      team &&
+      team.phase !== 'staged' &&
+      !team.archived &&
+      !team.halted;
+    if (!active) return Math.max(0, base);
+    const since = Number(task.activeSince || task.updatedAt || 0);
+    if (!since) return Math.max(0, base);
+    return Math.max(0, base + Math.max(0, now - since));
+  }
+
   function computeTeamElapsedMs(team) {
     if (!team || team.phase === 'staged') return 0;
-    const start = team.approvedAt || team.createdAt || 0;
-    if (!start) return 0;
-    const active = !team.archived && !team.halted && !isTeamFinished(team);
-    if (active) return Math.max(0, Date.now() - start);
-    const taskMax = (team.tasks || []).reduce(
-      (mx, t) => Math.max(mx, Number(t.updatedAt || 0)),
-      0
+    const tasks = team.tasks || [];
+    const now = Date.now();
+    const hasTracked = tasks.some(
+      (t) => t.workDurationMs != null || t.activeSince != null || isTaskActive(t)
     );
-    const end = Math.max(start, taskMax || start);
-    return Math.max(0, end - start);
+    if (hasTracked) {
+      return tasks.reduce((sum, t) => sum + computeTaskWorkMs(t, team, now), 0);
+    }
+    if (team.archived || team.halted || isTeamFinished(team)) {
+      const start = team.approvedAt || team.createdAt || 0;
+      if (!start) return 0;
+      const taskMax = tasks.reduce((mx, t) => Math.max(mx, Number(t.updatedAt || 0)), 0);
+      return Math.max(0, Math.max(start, taskMax || start) - start);
+    }
+    return 0;
   }
 
   function formatRelative(ms) {
@@ -1195,7 +1224,7 @@
             team
               ? `<div class="hat-head-meta">${stats.memberCount} ${esc(tr('members'))} · ${stats.completed}/${stats.total} ${esc(tr('done'))} · ${stats.messageCount} ${esc(tr('messages'))}${
                   team.phase !== 'staged'
-                    ? ` · <span class="hat-timer${!team.archived && !team.halted && !isTeamFinished(team) ? ' is-live' : ''}" data-hat-timer-team="${esc(team.id)}">⏱ ${esc(formatDuration(computeTeamElapsedMs(team)))}</span>`
+                    ? ` · <span class="hat-timer${hasActiveWork(team) ? ' is-live' : ''}" data-hat-timer-team="${esc(team.id)}">⏱ ${esc(formatDuration(computeTeamElapsedMs(team)))}</span>`
                     : ''
                 }</div>`
               : '<div class="hat-head-meta"></div>'

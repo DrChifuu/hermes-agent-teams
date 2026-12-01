@@ -274,6 +274,8 @@ pub fn maybe_spawn_repair_loop(team: &mut TeamState, failed_review_id: &str) -> 
         source_finding_ids: Some(finding_ids),
         coverage_of: review.coverage_of.clone(),
         revisions: None,
+        active_since: None,
+        work_duration_ms: None,
         created_at: now,
         updated_at: now,
     };
@@ -326,6 +328,8 @@ pub fn maybe_spawn_repair_loop(team: &mut TeamState, failed_review_id: &str) -> 
         source_finding_ids: None,
         coverage_of: review.coverage_of.clone(),
         revisions: None,
+        active_since: None,
+        work_duration_ms: None,
         created_at: now,
         updated_at: now,
     };

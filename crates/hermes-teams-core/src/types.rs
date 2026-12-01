@@ -403,6 +403,10 @@ pub struct TeamTask {
     pub coverage_of: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub revisions: Option<Vec<TaskRevision>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_since: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_duration_ms: Option<u64>,
     pub created_at: u64,
     pub updated_at: u64,
 }
@@ -410,6 +414,22 @@ pub struct TeamTask {
 impl TeamTask {
     pub fn effective_kind(&self) -> TaskKind {
         self.kind.unwrap_or(TaskKind::Work)
+    }
+
+    /// Start (or keep running) the active work timer for this task stage at `now` (epoch ms).
+    pub fn start_work_timer(&mut self, now: u64) {
+        if self.active_since.is_none() {
+            self.active_since = Some(now);
+        }
+    }
+
+    /// Stop the active work timer for this task stage at `now` (epoch ms) and accumulate elapsed ms.
+    pub fn stop_work_timer(&mut self, now: u64) {
+        if let Some(since) = self.active_since.take() {
+            let delta = now.saturating_sub(since);
+            let prev = self.work_duration_ms.unwrap_or(0);
+            self.work_duration_ms = Some(prev.saturating_add(delta));
+        }
     }
 }
 

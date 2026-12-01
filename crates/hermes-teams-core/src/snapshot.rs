@@ -30,6 +30,10 @@ pub struct SnapshotTask {
     pub verdict: Option<crate::types::ReviewVerdict>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub round: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_since: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_duration_ms: Option<u64>,
     pub updated_at: u64,
 }
 
@@ -191,6 +195,8 @@ fn build_team_snapshot_with_dir(
                 attempt: t.attempt,
                 verdict: t.verdict,
                 round: t.round,
+                active_since: t.active_since,
+                work_duration_ms: t.work_duration_ms,
                 updated_at: t.updated_at,
             }
         })
