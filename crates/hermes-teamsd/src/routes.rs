@@ -18,7 +18,7 @@ use serde_json::{json, Value};
 use std::convert::Infallible;
 use std::path::PathBuf;
 use std::time::Duration;
-use tokio_stream::wrappers::BroadcastStream;
+use tokio_stream::wrappers::{BroadcastStream, ReceiverStream};
 use tokio_stream::StreamExt;
 
 pub fn build_router(state: AppState) -> Router {
@@ -37,6 +37,7 @@ pub fn build_router(state: AppState) -> Router {
             get(get_activity_handler).post(post_activity_handler),
         )
         .route("/api/v1/directives/poll", get(poll_directives_handler))
+        .route("/api/v1/directives/stream", get(directives_sse_handler))
         .route("/api/v1/members/bind", post(bind_member_handler))
         .route("/api/v1/tools/{tool_name}", post(dispatch_tool_handler))
         .route("/api/v1/plan/approve", post(plan_approve_handler))
@@ -307,6 +308,13 @@ async fn post_activity_handler(
 ) -> Result<Json<Value>, ApiError> {
     verify_request_auth(state.auth_mode(), &headers)?;
     let ws = state.resolve_workspace_for_team(body.workspace.as_deref(), &body.team_id);
+    let is_succeeded = matches!(
+        body.runtime_state.as_deref().map(str::trim),
+        Some("succeeded")
+    ) || (body.runtime_state.is_none()
+        && matches!(body.kind.as_str(), "completed" | "succeeded"));
+    let subagent_id_for_recovery = body.subagent_id.clone();
+
     let ev = state.record_activity(
         &body.team_id,
         &body.member,
@@ -320,8 +328,36 @@ async fn post_activity_handler(
         body.runtime_state,
         body.error,
     );
+
+    let mut auto_recovered = false;
+    if is_succeeded && !body.member.is_empty() && body.member != "system" {
+        let candidate = state.with_engine(&ws, |engine| {
+            engine.build_stalled_member_recovery(
+                &body.team_id,
+                &body.member,
+                subagent_id_for_recovery.as_deref(),
+            )
+        });
+        if let Some((task_id, directive)) = candidate {
+            if state.mark_auto_recovered(&body.team_id, &body.member, &task_id) {
+                tracing::warn!(
+                    team_id = %body.team_id,
+                    member = %body.member,
+                    task_id = %task_id,
+                    "auto-recovering stalled member after succeeded turn with open task"
+                );
+                state.enqueue_directives(&ws, vec![directive]);
+                auto_recovered = true;
+            }
+        }
+    }
+
     state.publish_event(&ws, Some(body.team_id), "activity");
-    Ok(Json(json!({ "ok": true, "event": ev })))
+    Ok(Json(json!({
+        "ok": true,
+        "event": ev,
+        "autoRecovered": auto_recovered,
+    })))
 }
 
 #[derive(Debug, Deserialize)]
@@ -338,6 +374,54 @@ async fn poll_directives_handler(
     verify_request_auth(state.auth_mode(), &headers)?;
     let items = state.drain_directives(q.workspace.as_deref());
     Ok(Json(json!({ "ok": true, "directives": items })))
+}
+
+async fn directives_sse_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<PollQuery>,
+) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, ApiError> {
+    verify_request_auth(state.auth_mode(), &headers)?;
+    let ws_filter = q
+        .workspace
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(64);
+    let mut watch_rx = state.subscribe_directives();
+
+    tokio::spawn(async move {
+        loop {
+            // Mark current watch version as seen BEFORE draining so any concurrent enqueue
+            // triggers `watch_rx.changed()` on the next iteration without lost wakeups.
+            watch_rx.borrow_and_update();
+            let items = state.drain_directives(ws_filter.as_deref());
+            for item in items {
+                let id = item.id.to_string();
+                let data = serde_json::to_string(&item).unwrap_or_else(|_| "{}".to_string());
+                let ev = Event::default().event("directive").id(id).data(data);
+                if tx.send(Ok(ev)).await.is_err() {
+                    return;
+                }
+            }
+            tokio::select! {
+                res = watch_rx.changed() => {
+                    if res.is_err() {
+                        return;
+                    }
+                }
+                () = tx.closed() => {
+                    return;
+                }
+            }
+        }
+    });
+
+    let stream = ReceiverStream::new(rx);
+    Ok(Sse::new(stream).keep_alive(
+        KeepAlive::new()
+            .interval(Duration::from_secs(15))
+            .text("keep-alive"),
+    ))
 }
 
 #[derive(Debug, Deserialize)]
@@ -929,5 +1013,306 @@ impl IntoResponse for ApiError {
             })),
         )
             .into_response()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::auth::AuthMode;
+    use hermes_teams_core::operations::{CreateTaskInput, CreateTeamInput};
+    use hermes_teams_core::types::{EngineDirective, TaskStatus};
+    use hermes_teams_core::TeamsConfig;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpStream as StdTcpStream;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use tokio::net::TcpListener;
+
+    static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_workspace() -> PathBuf {
+        let n = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "hermes-teamsd-test-{}-{n}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp workspace");
+        dir
+    }
+
+    async fn spawn_test_server(ws: PathBuf) -> (AppState, std::net::SocketAddr) {
+        let state = AppState::new(AuthMode::Legacy, ws, TeamsConfig::default());
+        let app = build_router(state.clone());
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (state, addr)
+    }
+
+    async fn http_json(
+        addr: std::net::SocketAddr,
+        method: &str,
+        path: &str,
+        body: Option<Value>,
+    ) -> (u16, Value) {
+        let method = method.to_string();
+        let path = path.to_string();
+        tokio::task::spawn_blocking(move || {
+            let mut stream = StdTcpStream::connect(addr).expect("connect");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .expect("set timeout");
+            let body_bytes = body
+                .map(|v| serde_json::to_vec(&v).expect("serialize body"))
+                .unwrap_or_default();
+            let req = format!(
+                "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body_bytes.len()
+            );
+            stream.write_all(req.as_bytes()).expect("write head");
+            if !body_bytes.is_empty() {
+                stream.write_all(&body_bytes).expect("write body");
+            }
+            let mut resp = Vec::new();
+            stream.read_to_end(&mut resp).expect("read resp");
+            let text = String::from_utf8_lossy(&resp);
+            let (head, body_str) = text.split_once("\r\n\r\n").expect("http split");
+            let status: u16 = head
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .and_then(|s| s.parse().ok())
+                .expect("status code");
+            let parsed: Value = serde_json::from_str(body_str.trim()).expect("json body");
+            (status, parsed)
+        })
+        .await
+        .expect("join http_json")
+    }
+
+    #[tokio::test]
+    async fn directives_sse_delivers_immediately_without_polling() {
+        let ws = temp_workspace();
+        let (state, addr) = spawn_test_server(ws.clone()).await;
+
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        let sse_task = tokio::task::spawn_blocking(move || {
+            let mut stream = StdTcpStream::connect(addr).expect("connect sse");
+            stream
+                .set_read_timeout(Some(Duration::from_millis(400)))
+                .expect("set sse timeout");
+            let req = "GET /api/v1/directives/stream HTTP/1.1\r\nHost: 127.0.0.1\r\nAccept: text/event-stream\r\n\r\n";
+            stream.write_all(req.as_bytes()).expect("write sse req");
+
+            let mut reader = BufReader::new(stream);
+            let mut status_line = String::new();
+            reader.read_line(&mut status_line).expect("status");
+            assert!(
+                status_line.contains("200"),
+                "unexpected status: {status_line}"
+            );
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).expect("hdr");
+                if line == "\r\n" || line.is_empty() {
+                    break;
+                }
+            }
+            let _ = ready_tx.send(());
+
+            let mut event_name = String::new();
+            let mut data_line = String::new();
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).expect("sse line");
+                let trimmed = line.trim();
+                if let Some(ev) = trimmed.strip_prefix("event:") {
+                    event_name = ev.trim().to_string();
+                } else if let Some(d) = trimmed.strip_prefix("data:") {
+                    data_line = d.trim().to_string();
+                } else if trimmed.is_empty() && !data_line.is_empty() {
+                    break;
+                }
+            }
+            (event_name, data_line)
+        });
+
+        ready_rx.await.expect("sse connected");
+        let started = std::time::Instant::now();
+        state.enqueue_directives(
+            &ws,
+            vec![EngineDirective::WakeCaptain {
+                team_id: "t-sse".to_string(),
+                captain_session_id: "cap-1".to_string(),
+                message: "hello-sse".to_string(),
+            }],
+        );
+
+        let (event_name, data_line) = sse_task.await.expect("sse task");
+        assert!(started.elapsed() < Duration::from_millis(250));
+        assert_eq!(event_name, "directive");
+        let payload: Value = serde_json::from_str(&data_line).expect("parse sse data");
+        assert_eq!(payload["directive"]["kind"], "wake_captain");
+        assert_eq!(payload["directive"]["message"], "hello-sse");
+
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[tokio::test]
+    async fn directives_poll_remains_backwards_compatible() {
+        let ws = temp_workspace();
+        let (state, addr) = spawn_test_server(ws.clone()).await;
+
+        state.enqueue_directives(
+            &ws,
+            vec![EngineDirective::WakeCaptain {
+                team_id: "t-poll".to_string(),
+                captain_session_id: "cap-2".to_string(),
+                message: "hello-poll".to_string(),
+            }],
+        );
+
+        let (status, body) = http_json(addr, "GET", "/api/v1/directives/poll", None).await;
+        assert_eq!(status, 200);
+        assert_eq!(body["ok"], true);
+        let dirs = body["directives"].as_array().expect("directives array");
+        assert_eq!(dirs.len(), 1);
+        assert_eq!(dirs[0]["directive"]["kind"], "wake_captain");
+        assert_eq!(dirs[0]["directive"]["message"], "hello-poll");
+
+        // Second poll should be empty (drained).
+        let (status2, body2) = http_json(addr, "GET", "/api/v1/directives/poll", None).await;
+        assert_eq!(status2, 200);
+        assert_eq!(body2["directives"].as_array().expect("arr").len(), 0);
+
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[tokio::test]
+    async fn auto_recovery_fires_once_for_stalled_task_and_not_when_closed() {
+        let ws = temp_workspace();
+        let (state, addr) = spawn_test_server(ws.clone()).await;
+
+        // Create a running team with 1 member and 1 claimed task.
+        let team_id = state.with_engine(&ws, |engine| {
+            let create_input: CreateTeamInput = serde_json::from_value(json!({
+                "name": "recovery-test",
+                "captainSessionId": "cap-rec",
+                "approval": "automatic",
+                "members": [{ "name": "worker-a", "role": "teammate" }]
+            }))
+            .expect("parse create team");
+            let created = engine.create_team(create_input).expect("create team");
+            let tid = created.team.id.clone();
+            engine
+                .bind_member_session(&tid, "worker-a", "sub-1", None)
+                .expect("bind");
+            let task_input: CreateTaskInput = serde_json::from_value(json!({
+                "teamId": tid,
+                "subject": "Finish work",
+                "description": "Do the thing",
+                "assignee": "worker-a"
+            }))
+            .expect("parse create task");
+            let t_out = engine.create_task(task_input).expect("create task");
+            assert_eq!(t_out.team.tasks[0].status, TaskStatus::Claimed);
+            tid
+        });
+
+        // 1. First `succeeded` activity with active claimed task -> triggers auto-recovery once.
+        let (st1, res1) = http_json(
+            addr,
+            "POST",
+            "/api/v1/activity",
+            Some(json!({
+                "workspace": ws.to_string_lossy(),
+                "teamId": team_id,
+                "member": "worker-a",
+                "subagentId": "sub-1",
+                "kind": "completed",
+                "summary": "Turn finished",
+                "runtimeState": "succeeded"
+            })),
+        )
+        .await;
+        assert_eq!(st1, 200);
+        assert_eq!(res1["autoRecovered"], true);
+
+        let drained = state.drain_directives(None);
+        assert_eq!(drained.len(), 1);
+        match &drained[0].directive {
+            EngineDirective::WakeMember {
+                member_name,
+                task_id,
+                message,
+                ..
+            } => {
+                assert_eq!(member_name, "worker-a");
+                assert!(task_id.is_some());
+                assert!(message.contains("[Auto-Recovery]"));
+            }
+            other => panic!("expected WakeMember, got {other:?}"),
+        }
+
+        // 2. Repeated `succeeded` for the same (team, member, task) -> must NOT duplicate.
+        let (st2, res2) = http_json(
+            addr,
+            "POST",
+            "/api/v1/activity",
+            Some(json!({
+                "workspace": ws.to_string_lossy(),
+                "teamId": team_id,
+                "member": "worker-a",
+                "subagentId": "sub-1",
+                "kind": "completed",
+                "summary": "Turn finished again",
+                "runtimeState": "succeeded"
+            })),
+        )
+        .await;
+        assert_eq!(st2, 200);
+        assert_eq!(res2["autoRecovered"], false);
+        assert!(state.drain_directives(None).is_empty());
+
+        // 3. Complete all tasks, then send `succeeded` -> must NOT recover.
+        state.with_engine(&ws, |engine| {
+            let task2_input: CreateTaskInput = serde_json::from_value(json!({
+                "teamId": team_id,
+                "subject": "Second task",
+                "description": "Already done",
+                "assignee": "worker-a"
+            }))
+            .expect("parse create task 2");
+            let _ = engine.create_task(task2_input).expect("create task 2");
+            let mut team = engine.store().load_team(&team_id).expect("load");
+            for t in &mut team.tasks {
+                t.status = TaskStatus::Completed;
+            }
+            engine.store().save_team(&team).expect("save");
+        });
+
+        let (st3, res3) = http_json(
+            addr,
+            "POST",
+            "/api/v1/activity",
+            Some(json!({
+                "workspace": ws.to_string_lossy(),
+                "teamId": team_id,
+                "member": "worker-a",
+                "subagentId": "sub-1",
+                "kind": "completed",
+                "summary": "All done",
+                "runtimeState": "succeeded"
+            })),
+        )
+        .await;
+        assert_eq!(st3, 200);
+        assert_eq!(res3["autoRecovered"], false);
+        assert!(state.drain_directives(None).is_empty());
+
+        let _ = std::fs::remove_dir_all(&ws);
     }
 }

@@ -1933,6 +1933,70 @@ impl TeamEngine {
 
         Ok(())
     }
+
+    /// Build a deterministic auto-recovery `WakeMember` directive if `member_name` exited
+    /// `succeeded` while still owning an active (`claimed` or `in_progress`) task.
+    /// Returns `Some((task_id, EngineDirective))` if recovery is warranted, `None` otherwise.
+    #[must_use]
+    pub fn build_stalled_member_recovery(
+        &self,
+        team_id: &str,
+        member_name: &str,
+        exited_subagent_id: Option<&str>,
+    ) -> Option<(String, EngineDirective)> {
+        let team = self.store.load_team(team_id).ok()?;
+        if team.effective_phase() != TeamPhase::Running || team.is_halted() {
+            return None;
+        }
+        let member = team.find_member(member_name)?;
+        if member.status == MemberStatus::Removed {
+            return None;
+        }
+        let clean_sid = exited_subagent_id.map(str::trim).filter(|s| !s.is_empty());
+        if let Some(sid) = clean_sid {
+            if !member.id.is_empty() && member.id != sid {
+                return None;
+            }
+        }
+        let open_task = team.tasks.iter().find(|t| {
+            t.assignee.as_deref() == Some(member_name)
+                && matches!(t.status, TaskStatus::Claimed | TaskStatus::InProgress)
+        })?;
+        let status_str = open_task.status.to_string();
+        let subj = if open_task.subject.trim().is_empty() {
+            open_task.id.as_str()
+        } else {
+            open_task.subject.as_str()
+        };
+        let message = format!(
+            "[Auto-Recovery] Your previous turn exited while task '{}' ({}) is still status='{}' assigned to you in team '{}'. Call `agent_teams_status(teamId=\"{}\")` to confirm your current `attemptId`, finish any remaining work for '{}', and report completion with `agent_teams_update_task`.",
+            open_task.id, subj, status_str, team.id, team.id, open_task.id
+        );
+        let role = member
+            .role
+            .clone()
+            .unwrap_or_else(|| "teammate".to_string());
+        let subagent_id = clean_sid.map_or_else(|| member.id.clone(), ToString::to_string);
+        let directive = EngineDirective::WakeMember {
+            team_id: team.id.clone(),
+            captain_session_id: team.captain_session_id.clone(),
+            member_name: member.name.clone(),
+            role,
+            provider: member.provider.clone(),
+            model: member.model.clone(),
+            reasoning_effort: member.reasoning_effort.clone(),
+            execution_prompt: member.execution_prompt.clone(),
+            tool_filter: member.tool_filter.clone(),
+            subagent_id,
+            task_id: Some(open_task.id.clone()),
+            attempt_id: open_task
+                .attempt_id
+                .clone()
+                .or_else(|| Some("recovery".to_string())),
+            message,
+        };
+        Some((open_task.id.clone(), directive))
+    }
 }
 
 fn build_spawn_directives(team: &TeamState) -> Vec<EngineDirective> {
