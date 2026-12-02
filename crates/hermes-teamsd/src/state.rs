@@ -1,12 +1,12 @@
 use crate::auth::AuthMode;
 use hermes_teams_core::{EngineDirective, TeamEngine, TeamStore, TeamsConfig};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, watch};
 
 /// Live event broadcast to connected `WebUI` SSE clients whenever team state mutates.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -93,12 +93,16 @@ struct InnerState {
     workspace_locks: Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>,
     /// Pending directives triggered by `WebUI` clicks, drained by the Hermes plugin bridge.
     directive_queue: Mutex<(u64, VecDeque<QueuedDirective>)>,
+    /// Watch notifier bumped whenever directives are enqueued, waking SSE consumers immediately.
+    directive_tx: watch::Sender<u64>,
     /// Broadcast channel for real-time `WebUI` SSE subscribers.
     events_tx: broadcast::Sender<LiveEvent>,
     /// Track known workspaces so `/api/v1/state` without explicit workspace still finds active teams.
     known_workspaces: Mutex<Vec<PathBuf>>,
     /// In-memory ring buffer of live background agent activity + per-member runtime status.
     activity: Mutex<ActivityStore>,
+    /// One-shot auto-recovery guard keyed by `(team_id, member_name, task_id)`.
+    auto_recovered_tasks: Mutex<HashSet<(String, String, String)>>,
     /// When enabled, new teams default to `approval: "automatic"` and `toolPolicy: "full"`.
     full_access: AtomicBool,
 }
@@ -110,6 +114,7 @@ pub struct AppState(Arc<InnerState>);
 impl AppState {
     pub fn new(auth_mode: AuthMode, default_workspace: PathBuf, config: TeamsConfig) -> Self {
         let (events_tx, _) = broadcast::channel(256);
+        let (directive_tx, _) = watch::channel(0u64);
         let mut known = vec![default_workspace.clone()];
         for ws in Self::load_seed_workspaces() {
             if ws.is_dir() && !known.iter().any(|p| p == &ws) {
@@ -123,9 +128,11 @@ impl AppState {
             config,
             workspace_locks: Mutex::new(HashMap::new()),
             directive_queue: Mutex::new((0, VecDeque::new())),
+            directive_tx,
             events_tx,
             known_workspaces: Mutex::new(known),
             activity: Mutex::new(ActivityStore::default()),
+            auto_recovered_tasks: Mutex::new(HashSet::new()),
             full_access: AtomicBool::new(Self::load_full_access()),
         }))
     }
@@ -351,7 +358,7 @@ impl AppState {
         if directives.is_empty() {
             return;
         }
-        if let Ok(mut guard) = self.0.directive_queue.lock() {
+        let new_seq = if let Ok(mut guard) = self.0.directive_queue.lock() {
             let ws_str = workspace.to_string_lossy().to_string();
             for dir in directives {
                 guard.0 += 1;
@@ -365,7 +372,32 @@ impl AppState {
             while guard.1.len() > 256 {
                 guard.1.pop_front();
             }
+            Some(guard.0)
+        } else {
+            None
+        };
+        if let Some(seq) = new_seq {
+            let _ = self.0.directive_tx.send(seq);
         }
+    }
+
+    pub fn subscribe_directives(&self) -> watch::Receiver<u64> {
+        self.0.directive_tx.subscribe()
+    }
+
+    /// Record a one-shot auto-recovery guard for `(team_id, member_name, task_id)`.
+    /// Returns `true` if this is the first recovery for that tuple, `false` if already recovered.
+    pub fn mark_auto_recovered(&self, team_id: &str, member_name: &str, task_id: &str) -> bool {
+        let mut guard = self
+            .0
+            .auto_recovered_tasks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.insert((
+            team_id.to_string(),
+            member_name.to_string(),
+            task_id.to_string(),
+        ))
     }
 
     pub fn drain_directives(&self, workspace_filter: Option<&str>) -> Vec<QueuedDirective> {
@@ -551,5 +583,8 @@ impl AppState {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.events.remove(team_id);
         guard.runtime.retain(|(tid, _), _| tid != team_id);
+        if let Ok(mut recovered) = self.0.auto_recovered_tasks.lock() {
+            recovered.retain(|(tid, _, _)| tid != team_id);
+        }
     }
 }

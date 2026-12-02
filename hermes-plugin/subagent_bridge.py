@@ -12,7 +12,7 @@ import time
 import urllib.request
 from typing import Any
 
-from .client import TeamsDaemonClient
+from .client import StreamConnectionError, StreamUnsupportedError, TeamsDaemonClient
 from .prompts import MEMBER_INSTRUCTIONS
 
 _log = logging.getLogger(__name__)
@@ -171,19 +171,16 @@ class SubagentBridge:
         self._session_to_subagent: dict[str, str] = {}
         # Track terminal subagents already reported so we reconcile each handle once.
         self._terminal_reported: set[str] = set()
-        # (team_id, member_name) -> latest bound subagent_id (prevents old exiting turns from triggering recovery)
-        self._latest_subagent_for_member: dict[tuple[str, str], str] = {}
         # subagent_id -> (wake_directive, workspace) for P2P steers in case the child exits before reading them
         self._pending_steers: dict[str, tuple[dict[str, Any], str]] = {}
-        # Bounded recovery guard: at most 1 automatic recovery per (team_id, member_name, task_id)
-        self._auto_recovered_tasks: set[tuple[str, str, str]] = set()
         self._captain_agents: dict[str, Any] = {}  # captain_session_id -> AIAgent
         self._last_captain_agent: Any = None
         self._lock = threading.Lock()
         self._launch_lock = threading.Lock()
         self._stop_event = threading.Event()
         self._poller: threading.Thread | None = None
-        self._status_tick: int = 0
+        self._reconciler: threading.Thread | None = None
+        self._stream_unsupported: bool = False
         self._activity_queue: queue.Queue[dict[str, Any]] = queue.Queue(maxsize=256)
         self._activity_worker: threading.Thread | None = None
 
@@ -434,38 +431,89 @@ class SubagentBridge:
         return (None, None)
 
     def start_poller(self) -> None:
-        if self._poller is not None and self._poller.is_alive():
-            return
         self._stop_event.clear()
-        self._poller = threading.Thread(
-            target=self._poll_loop,
-            name="hermes-agent-teams-directive-poller",
-            daemon=True,
-        )
-        self._poller.start()
+        if self._poller is None or not self._poller.is_alive():
+            self._poller = threading.Thread(
+                target=self._poll_loop,
+                name="hermes-agent-teams-directive-stream",
+                daemon=True,
+            )
+            self._poller.start()
+        if self._reconciler is None or not self._reconciler.is_alive():
+            self._reconciler = threading.Thread(
+                target=self._reconcile_loop,
+                name="hermes-agent-teams-handle-reconciler",
+                daemon=True,
+            )
+            self._reconciler.start()
 
     def stop(self) -> None:
         self._stop_event.set()
 
-    def _poll_loop(self) -> None:
-        while not self._stop_event.wait(0.5):
-            try:
-                queued = self.client.poll_directives()
-                for item in queued:
-                    ws = str(item.get("workspace") or "")
-                    directive = item.get("directive")
-                    if isinstance(directive, dict):
-                        self.execute_directives([directive], workspace=ws)
-            except Exception as exc:  # noqa: BLE001
-                _log.debug("hermes-agent-teams directive poll tick error: %s", exc)
+    def _dispatch_stream_item(self, item: dict[str, Any]) -> None:
+        ws = str(item.get("workspace") or "")
+        directive = item.get("directive")
+        if isinstance(directive, dict):
+            self.execute_directives([directive], workspace=ws)
+            return
+        directives = item.get("directives")
+        if isinstance(directives, list):
+            valid = [d for d in directives if isinstance(d, dict)]
+            if valid:
+                self.execute_directives(valid, workspace=ws)
+            return
+        if isinstance(item.get("kind"), str):
+            self.execute_directives([item], workspace=ws)
 
-            # Reconcile tracked subagent handles every ~1.5s to detect completions & crashes.
-            self._status_tick += 1
-            if self._status_tick % 3 == 0:
+    def _poll_once(self) -> None:
+        queued = self.client.poll_directives()
+        for item in queued:
+            if isinstance(item, dict):
+                self._dispatch_stream_item(item)
+
+    def _poll_loop(self) -> None:
+        backoff = 0.5
+        max_backoff = 5.0
+        while not self._stop_event.is_set():
+            if self._stream_unsupported:
                 try:
-                    self._reconcile_handles()
+                    self._poll_once()
                 except Exception as exc:  # noqa: BLE001
-                    _log.debug("hermes-agent-teams handle reconcile tick error: %s", exc)
+                    _log.debug("hermes-agent-teams directive poll tick error: %s", exc)
+                if self._stop_event.wait(0.5):
+                    break
+                continue
+
+            try:
+                received_any = False
+                for item in self.client.iter_directive_stream(stop_event=self._stop_event):
+                    received_any = True
+                    backoff = 0.5
+                    try:
+                        self._dispatch_stream_item(item)
+                    except Exception as exc:  # noqa: BLE001
+                        _log.debug("hermes-agent-teams directive dispatch error: %s", exc)
+                if self._stop_event.is_set():
+                    break
+                if received_any:
+                    backoff = 0.5
+            except StreamUnsupportedError:
+                _log.info("hermes-teamsd does not expose /api/v1/directives/stream; falling back to /poll")
+                self._stream_unsupported = True
+                continue
+            except (StreamConnectionError, Exception) as exc:  # noqa: BLE001
+                _log.debug("hermes-agent-teams directive stream error (retry in %.1fs): %s", backoff, exc)
+
+            if self._stop_event.wait(backoff):
+                break
+            backoff = min(backoff * 2.0, max_backoff)
+
+    def _reconcile_loop(self) -> None:
+        while not self._stop_event.wait(1.5):
+            try:
+                self._reconcile_handles()
+            except Exception as exc:  # noqa: BLE001
+                _log.debug("hermes-agent-teams handle reconcile tick error: %s", exc)
 
     def _reconcile_handles(self) -> None:
         lifecycle = getattr(self.ctx, "subagent_lifecycle", None)
@@ -517,7 +565,7 @@ class SubagentBridge:
                         r_state = state_name.lower()
                         msg = f"Subagente {state_name.lower()}"
 
-                    self.client.report_activity(
+                    report_res = self.client.report_activity(
                         team_id=team_id,
                         member=member_name,
                         workspace=workspace,
@@ -530,128 +578,37 @@ class SubagentBridge:
                         runtime_state=r_state,
                         error=err_msg[:350] if err_msg else None,
                     )
-
-                    if state_name == "SUCCEEDED":
-                        with self._lock:
-                            pending_steer = self._pending_steers.pop(sid, None)
-                            is_latest = self._latest_subagent_for_member.get((team_id, member_name)) == sid
-                        if is_latest:
-                            self._maybe_recover_stalled_member(
+                    with self._lock:
+                        pending_steer = self._pending_steers.pop(sid, None)
+                    auto_recovered = isinstance(report_res, dict) and bool(report_res.get("autoRecovered"))
+                    if state_name == "SUCCEEDED" and pending_steer is not None and not auto_recovered:
+                        steer_d, steer_ws = pending_steer
+                        goal_msg = str(steer_d.get("message") or "").strip()
+                        if goal_msg:
+                            ws = steer_ws or workspace
+                            new_sid, err = self._launch_member_turn(
                                 team_id=team_id,
+                                captain_session_id=captain_sid,
                                 member_name=member_name,
-                                workspace=workspace,
-                                captain_sid=captain_sid,
-                                pending_steer=pending_steer,
+                                role=str(steer_d.get("role") or "teammate"),
+                                provider=steer_d.get("provider"),
+                                model=steer_d.get("model"),
+                                reasoning_effort=steer_d.get("reasoning_effort") or steer_d.get("reasoningEffort"),
+                                execution_prompt=steer_d.get("execution_prompt") or steer_d.get("executionPrompt"),
+                                tool_filter=steer_d.get("tool_filter") or steer_d.get("toolFilter"),
+                                goal_prompt=goal_msg,
+                                workspace=ws,
                             )
-                    else:
-                        with self._lock:
-                            self._pending_steers.pop(sid, None)
+                            if new_sid or err:
+                                self.client.bind_member(
+                                    workspace=ws,
+                                    team_id=team_id,
+                                    member_name=member_name,
+                                    subagent_id=new_sid,
+                                    spawn_error=err,
+                                )
             except Exception as exc:  # noqa: BLE001
                 _log.debug("Reconcile check failed for %s: %s", sid, exc)
-
-    def _maybe_recover_stalled_member(
-        self,
-        *,
-        team_id: str,
-        member_name: str,
-        workspace: str,
-        captain_sid: str,
-        pending_steer: tuple[dict[str, Any], str] | None,
-    ) -> None:
-        """If a subagent exited SUCCEEDED while still owning a claimed/in_progress task, wake it cleanly once."""
-        try:
-            q = f"/api/v1/state?include_archived=0"
-            if workspace:
-                import urllib.parse
-
-                q += f"&workspace={urllib.parse.quote(workspace, safe='')}"
-            state = self.client._request("GET", q)
-            teams = state.get("teams") if isinstance(state, dict) else None
-            if not isinstance(teams, list):
-                return
-            team = next((t for t in teams if isinstance(t, dict) and t.get("id") == team_id), None)
-            if not team or team.get("phase") != "running" or team.get("halted") or team.get("archived"):
-                return
-            open_task = next(
-                (
-                    tk
-                    for tk in (team.get("tasks") or [])
-                    if isinstance(tk, dict)
-                    and tk.get("assignee") == member_name
-                    and tk.get("status") in {"claimed", "in_progress"}
-                ),
-                None,
-            )
-            if not open_task:
-                return
-            tid = str(open_task.get("id") or "")
-            if not tid:
-                return
-            guard_key = (team_id, member_name, tid)
-            with self._lock:
-                if guard_key in self._auto_recovered_tasks:
-                    return
-                self._auto_recovered_tasks.add(guard_key)
-
-            member_obj = next(
-                (m for m in (team.get("members") or []) if isinstance(m, dict) and m.get("name") == member_name),
-                {},
-            )
-            if pending_steer is not None:
-                steer_d, steer_ws = pending_steer
-                goal_msg = str(steer_d.get("message") or "")
-                role = str(steer_d.get("role") or member_obj.get("role") or "teammate")
-                provider = steer_d.get("provider") or member_obj.get("provider")
-                model = steer_d.get("model") or member_obj.get("model")
-                effort = steer_d.get("reasoning_effort") or steer_d.get("reasoningEffort") or member_obj.get("reasoningEffort")
-                exec_prompt = steer_d.get("execution_prompt") or steer_d.get("executionPrompt")
-                tool_filter = steer_d.get("tool_filter") or steer_d.get("toolFilter")
-                ws = steer_ws or workspace
-            else:
-                subj = str(open_task.get("subject") or tid)
-                goal_msg = (
-                    f"[Auto-Recovery] Your previous turn exited while task '{tid}' ({subj}) is still "
-                    f"status='{open_task.get('status')}' assigned to you in team '{team_id}'. "
-                    f"Call `agent_teams_status(teamId=\"{team_id}\")` to confirm your current `attemptId`, "
-                    f"finish any remaining work for '{tid}', and report completion with `agent_teams_update_task`."
-                )
-                role = str(member_obj.get("role") or "teammate")
-                provider = member_obj.get("provider")
-                model = member_obj.get("model")
-                effort = member_obj.get("reasoningEffort")
-                exec_prompt = None
-                tool_filter = None
-                ws = workspace
-
-            _log.warning(
-                "Auto-recovering stalled member %s/%s on open task %s after prior turn exited SUCCEEDED",
-                team_id,
-                member_name,
-                tid,
-            )
-            new_sid, err = self._launch_member_turn(
-                team_id=team_id,
-                captain_session_id=captain_sid,
-                member_name=member_name,
-                role=role,
-                provider=provider,
-                model=model,
-                reasoning_effort=effort,
-                execution_prompt=exec_prompt,
-                tool_filter=tool_filter,
-                goal_prompt=goal_msg,
-                workspace=ws,
-            )
-            if new_sid or err:
-                self.client.bind_member(
-                    workspace=ws,
-                    team_id=team_id,
-                    member_name=member_name,
-                    subagent_id=new_sid,
-                    spawn_error=err,
-                )
-        except Exception as exc:  # noqa: BLE001
-            _log.debug("Auto-recovery check failed for %s/%s: %s", team_id, member_name, exc)
 
     def execute_directives(self, directives: list[dict[str, Any]], *, workspace: str) -> None:
         for directive in directives:
@@ -748,7 +705,6 @@ class SubagentBridge:
                     with self._lock:
                         self._handles[subagent_id] = handle
                         self._terminal_reported.discard(subagent_id)
-                        self._latest_subagent_for_member[(team_id, member_name)] = subagent_id
                         self._member_lookup[subagent_id] = (
                             team_id,
                             member_name,
