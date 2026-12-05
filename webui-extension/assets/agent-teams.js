@@ -422,21 +422,33 @@
     const bases = uiState.apiBase === 'direct' ? [DIRECT_BASE, proxyBase] : [proxyBase, DIRECT_BASE];
     let lastErr = null;
     for (const base of bases) {
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 8000);
       try {
-        const res = await fetch(`${base}${path}`, Object.assign({ credentials: 'same-origin' }, options));
+        const res = await fetch(
+          `${base}${path}`,
+          Object.assign({ credentials: 'same-origin', signal: controller.signal }, options)
+        );
+        clearTimeout(timeoutId);
         if (res.ok) {
           uiState.apiBase = base === DIRECT_BASE ? 'direct' : 'proxy';
           return await res.json();
         }
+        const errBody = await res.json().catch(() => null);
         if (res.status === 403 || res.status === 404) {
+          if (errBody && errBody.ok === false && typeof errBody.error === 'string') {
+            const appErr = new Error(errBody.error);
+            appErr._httpAppError = true;
+            throw appErr;
+          }
           lastErr = new Error(`HTTP ${res.status}`);
           continue;
         }
-        const errBody = await res.json().catch(() => ({}));
-        const appErr = new Error(errBody.error || `HTTP ${res.status}`);
+        const appErr = new Error((errBody && errBody.error) || `HTTP ${res.status}`);
         appErr._httpAppError = true;
         throw appErr;
       } catch (err) {
+        clearTimeout(timeoutId);
         if (err && err._httpAppError) throw err;
         lastErr = err;
       }
@@ -626,23 +638,44 @@
     }
   }
 
+  let _sseRetryTimer = null;
+  let _sseRetries = 0;
+
   function connectSse() {
+    if (_sseRetryTimer) {
+      clearTimeout(_sseRetryTimer);
+      _sseRetryTimer = null;
+    }
     if (uiState.sse) {
       uiState.sse.close();
       uiState.sse = null;
     }
-    if (uiState.apiBase !== 'direct') {
+    if (!uiState.apiBase) {
+      return;
+    }
+    if (uiState.apiBase === 'proxy' && _sseRetries >= 2) {
       return;
     }
     try {
-      const url = `${DIRECT_BASE}/api/v1/events`;
+      const base = uiState.apiBase === 'direct' ? DIRECT_BASE : getProxyBase();
+      const url = `${base}/api/v1/events`;
       const es = new EventSource(url, { withCredentials: true });
       es.addEventListener('team_update', () => {
+        _sseRetries = 0;
         void refreshState();
       });
       es.onerror = () => {
         es.close();
         uiState.sse = null;
+        _sseRetries += 1;
+        if (uiState.apiBase === 'proxy' && _sseRetries >= 2) {
+          return;
+        }
+        const delayMs = Math.min(15000, 3000 * _sseRetries);
+        _sseRetryTimer = setTimeout(() => {
+          _sseRetryTimer = null;
+          connectSse();
+        }, delayMs);
       };
       uiState.sse = es;
     } catch (_err) {
@@ -1787,7 +1820,7 @@
           window.HermesTeamsDag.renderDag(
             dagMount,
             team,
-            Object.assign({}, mountOpts, { hoveredTaskId: tid, onHoverTask: () => {} })
+            Object.assign({}, mountOpts, { hoveredTaskId: tid })
           );
         }
       },
@@ -2205,7 +2238,7 @@
     document.querySelectorAll('[data-hat-timer-team]').forEach((el) => {
       const tid = el.getAttribute('data-hat-timer-team');
       const t = allTeams.find((x) => x.id === tid);
-      if (t && !t.archived && !t.halted && t.phase !== 'staged' && !isTeamFinished(t)) {
+      if (t && hasActiveWork(t)) {
         el.textContent = `⏱ ${formatDuration(computeTeamElapsedMs(t))}`;
       }
     });
@@ -2216,6 +2249,12 @@
       }
     });
   }, 1000);
+
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) {
+      void refreshState();
+    }
+  });
 
   refreshState().then(() => {
     void refreshSettings();

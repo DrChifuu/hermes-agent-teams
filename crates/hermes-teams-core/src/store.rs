@@ -3,6 +3,15 @@ use crate::types::{now_ms, TeamMessage, TeamState};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn sync_dir_best_effort(dir: &Path) {
+    if let Ok(d) = File::open(dir) {
+        let _ = d.sync_all();
+    }
+}
 
 /// Default state directory name inside each workspace.
 pub const DEFAULT_STATE_DIR: &str = ".agent-teams";
@@ -59,26 +68,33 @@ impl TeamStore {
 
     /// Persist `TeamState` atomically (write temp file -> sync -> rename).
     pub fn save_team(&self, team: &TeamState) -> Result<()> {
+        validate_safe_id(&team.id)?;
         let dir = self.team_dir(&team.id);
         fs::create_dir_all(dir.join("inbox"))?;
         let target = dir.join("team.json");
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp = dir.join(format!(
-            ".team.json.{}.{}.tmp",
+            ".team.json.{}.{}.{}.tmp",
             std::process::id(),
-            now_ms()
+            now_ms(),
+            seq
         ));
-        let bytes = serde_json::to_vec_pretty(team)?;
+        let mut to_save = team.clone();
+        to_save.updated_at = Some(now_ms());
+        let bytes = serde_json::to_vec_pretty(&to_save)?;
         {
             let mut file = File::create(&tmp)?;
             file.write_all(&bytes)?;
             file.sync_all()?;
         }
         fs::rename(&tmp, &target)?;
+        sync_dir_best_effort(&dir);
         Ok(())
     }
 
     /// Load an active team from disk.
     pub fn load_team(&self, team_id: &str) -> Result<TeamState> {
+        validate_safe_id(team_id)?;
         let path = self.team_file(team_id);
         if !path.is_file() {
             return Err(TeamsError::TeamNotFound(team_id.to_string()));
@@ -124,8 +140,12 @@ impl TeamStore {
             let path = entry.path().join("team.json");
             if path.is_file() {
                 if let Ok(raw) = fs::read(&path) {
-                    if let Ok(team) = serde_json::from_slice::<TeamState>(&raw) {
-                        out.push(team);
+                    match serde_json::from_slice::<TeamState>(&raw) {
+                        Ok(team) => out.push(team),
+                        Err(err) => eprintln!(
+                            "hermes-teams-core: skipping corrupt {}: {err}",
+                            path.display()
+                        ),
                     }
                 }
             }
@@ -225,6 +245,8 @@ impl TeamStore {
 
     /// Append one message to `<team>/inbox/<to>.jsonl`.
     pub fn append_message(&self, team_id: &str, msg: &TeamMessage) -> Result<()> {
+        validate_safe_id(team_id)?;
+        validate_safe_id(&msg.to)?;
         let inbox = self.inbox_dir(team_id);
         fs::create_dir_all(&inbox)?;
         let path = self.inbox_file(team_id, &msg.to);
@@ -238,19 +260,25 @@ impl TeamStore {
 
     /// Read all messages in `<team>/inbox/<agent>.jsonl`.
     pub fn read_inbox(&self, team_id: &str, agent: &str) -> Result<Vec<TeamMessage>> {
+        validate_safe_id(team_id)?;
+        validate_safe_id(agent)?;
         let path = self.inbox_file(team_id, agent);
         read_jsonl(&path)
     }
 
     /// Rewrite `<team>/inbox/<agent>.jsonl` atomically (used for marking delivered/read/discarded).
     pub fn write_inbox(&self, team_id: &str, agent: &str, messages: &[TeamMessage]) -> Result<()> {
+        validate_safe_id(team_id)?;
+        validate_safe_id(agent)?;
         let inbox = self.inbox_dir(team_id);
         fs::create_dir_all(&inbox)?;
         let target = self.inbox_file(team_id, agent);
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp = inbox.join(format!(
-            ".{agent}.jsonl.{}.{}.tmp",
+            ".{agent}.jsonl.{}.{}.{}.tmp",
             std::process::id(),
-            now_ms()
+            now_ms(),
+            seq
         ));
         {
             let mut file = File::create(&tmp)?;
@@ -262,6 +290,7 @@ impl TeamStore {
             file.sync_all()?;
         }
         fs::rename(&tmp, &target)?;
+        sync_dir_best_effort(&inbox);
         Ok(())
     }
 

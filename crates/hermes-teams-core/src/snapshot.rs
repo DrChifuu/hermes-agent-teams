@@ -105,7 +105,14 @@ pub struct TeamSnapshot {
     pub escalated: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolution: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approved_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub halted_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub halt_reason: Option<String>,
     pub created_at: u64,
+    pub updated_at: u64,
     pub stats: TeamStats,
     pub members: Vec<SnapshotMember>,
     pub tasks: Vec<SnapshotTask>,
@@ -285,7 +292,17 @@ fn build_team_snapshot_with_dir(
         halted: team.is_halted(),
         escalated: team.escalated.unwrap_or(false),
         resolution: team.resolution.clone(),
+        approved_at: team.approved_at,
+        halted_at: team.halted_at,
+        halt_reason: team.halt_reason.clone(),
         created_at: team.created_at,
+        updated_at: team.updated_at.unwrap_or_else(|| {
+            team.tasks
+                .iter()
+                .map(|t| t.updated_at)
+                .max()
+                .unwrap_or(team.created_at)
+        }),
         stats,
         members,
         tasks,

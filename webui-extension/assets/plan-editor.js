@@ -470,7 +470,14 @@
             if (el.tagName === 'INPUT') el.addEventListener('input', syncMember);
           });
           row.querySelector('.hat-remove-member').addEventListener('click', () => {
+            const removed = draft.members[idx];
+            const removedName = removed ? removed.name : '';
             draft.members.splice(idx, 1);
+            if (removedName) {
+              draft.tasks.forEach((t) => {
+                if (t.assignee === removedName) t.assignee = '';
+              });
+            }
             setDirty(true);
             paint();
           });
@@ -530,8 +537,13 @@
         });
 
         container.querySelector('[data-action="add-task"]').addEventListener('click', () => {
+          let maxN = 0;
+          draft.tasks.forEach((t) => {
+            const m = /^t(\d+)$/i.exec(String(t.id || '').trim());
+            if (m) maxN = Math.max(maxN, Number(m[1]));
+          });
           draft.tasks.push({
-            id: `t${draft.tasks.length + 1}`,
+            id: `t${maxN + 1}`,
             subject: '',
             assignee: draft.members[0] ? draft.members[0].name : '',
             dependencies: [],

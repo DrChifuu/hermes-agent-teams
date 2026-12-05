@@ -49,6 +49,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/team/delete", post(team_delete_handler))
         .route("/api/v1/team/resolution", post(team_resolution_handler))
         .route("/api/v1/member/update", post(member_update_handler))
+        .route("/api/v1/directives/ack", post(ack_directives_handler))
+        .route("/api/v1/recover", post(recover_handler))
         .with_state(state)
 }
 
@@ -206,7 +208,7 @@ async fn inbox_handler(
     Query(q): Query<InboxQuery>,
 ) -> Result<Json<Value>, ApiError> {
     verify_request_auth(state.auth_mode(), &headers)?;
-    let ws = state.resolve_workspace(q.workspace.as_deref());
+    let ws = state.resolve_workspace_for_team(q.workspace.as_deref(), &q.team_id);
     let msgs = state.with_engine(&ws, |engine| {
         engine.store().read_inbox(&q.team_id, &q.agent)
     })?;
@@ -299,6 +301,8 @@ struct PostActivityBody {
     runtime_state: Option<String>,
     #[serde(default)]
     error: Option<String>,
+    #[serde(default)]
+    truncated: bool,
 }
 
 async fn post_activity_handler(
@@ -330,24 +334,61 @@ async fn post_activity_handler(
     );
 
     let mut auto_recovered = false;
-    if is_succeeded && !body.member.is_empty() && body.member != "system" {
+    let should_try_recovery = (is_succeeded || body.truncated)
+        && !body.member.is_empty()
+        && body.member != "system";
+    if should_try_recovery {
         let candidate = state.with_engine(&ws, |engine| {
-            engine.build_stalled_member_recovery(
+            engine.build_stalled_member_recovery_opts(
                 &body.team_id,
                 &body.member,
                 subagent_id_for_recovery.as_deref(),
+                body.truncated,
             )
         });
-        if let Some((task_id, directive)) = candidate {
-            if state.mark_auto_recovered(&body.team_id, &body.member, &task_id) {
-                tracing::warn!(
-                    team_id = %body.team_id,
-                    member = %body.member,
-                    task_id = %task_id,
-                    "auto-recovering stalled member after succeeded turn with open task"
-                );
-                state.enqueue_directives(&ws, vec![directive]);
-                auto_recovered = true;
+        if let Some((task_id, attempt_id, directive)) = candidate {
+            match state.check_or_record_auto_recovery(
+                &body.team_id,
+                &body.member,
+                &task_id,
+                &attempt_id,
+                subagent_id_for_recovery.as_deref(),
+            ) {
+                crate::state::AutoRecoveryDecision::FireRecovery => {
+                    tracing::warn!(
+                        team_id = %body.team_id,
+                        member = %body.member,
+                        task_id = %task_id,
+                        truncated = body.truncated,
+                        "auto-recovering stalled member after turn exit with open task"
+                    );
+                    state.enqueue_directives(&ws, vec![directive]);
+                    auto_recovered = true;
+                }
+                crate::state::AutoRecoveryDecision::DuplicateTelemetry => {}
+                crate::state::AutoRecoveryDecision::Exhausted => {
+                    tracing::warn!(
+                        team_id = %body.team_id,
+                        member = %body.member,
+                        task_id = %task_id,
+                        "auto-recovery exhausted; releasing task and waking captain"
+                    );
+                    if let Ok(out) = state.with_engine(&ws, |engine| {
+                        engine.fail_exhausted_recovery(
+                            &body.team_id,
+                            &body.member,
+                            subagent_id_for_recovery.as_deref(),
+                            if body.truncated {
+                                "output truncated repeatedly before closing task"
+                            } else {
+                                "turn exited repeatedly without closing task"
+                            },
+                        )
+                    }) {
+                        state.enqueue_directives(&ws, out.directives);
+                        state.publish_event(&ws, Some(out.team.id), "member_bound");
+                    }
+                }
             }
         }
     }
@@ -376,6 +417,62 @@ async fn poll_directives_handler(
     Ok(Json(json!({ "ok": true, "directives": items })))
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AckDirectivesBody {
+    #[serde(default)]
+    ids: Vec<u64>,
+}
+
+async fn ack_directives_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<AckDirectivesBody>,
+) -> Result<Json<Value>, ApiError> {
+    verify_request_auth(state.auth_mode(), &headers)?;
+    let acked = state.ack_directives(&body.ids);
+    Ok(Json(json!({ "ok": true, "acked": acked })))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RecoverBody {
+    #[serde(default)]
+    workspace: Option<String>,
+    #[serde(default)]
+    team_id: Option<String>,
+    #[serde(default)]
+    active_subagent_ids: Vec<String>,
+}
+
+async fn recover_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<RecoverBody>,
+) -> Result<Json<Value>, ApiError> {
+    verify_request_auth(state.auth_mode(), &headers)?;
+    let live: std::collections::HashSet<String> = body
+        .active_subagent_ids
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let ws_opt = match (&body.workspace, &body.team_id) {
+        (ws, Some(tid)) => Some(state.resolve_workspace_for_team(ws.as_deref(), tid)),
+        (Some(ws), None) => Some(state.resolve_workspace(Some(ws.as_str()))),
+        (None, None) => None,
+    };
+    let recovered = state.recover_workspaces(
+        ws_opt.as_deref(),
+        &live,
+        body.team_id.as_deref(),
+    );
+    if let Some(ws) = ws_opt {
+        state.publish_event(&ws, body.team_id, "team_recovered");
+    }
+    Ok(Json(json!({ "ok": true, "recovered": recovered })))
+}
+
 async fn directives_sse_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -394,12 +491,14 @@ async fn directives_sse_handler(
             // Mark current watch version as seen BEFORE draining so any concurrent enqueue
             // triggers `watch_rx.changed()` on the next iteration without lost wakeups.
             watch_rx.borrow_and_update();
-            let items = state.drain_directives(ws_filter.as_deref());
+            let items = state.lease_directives(ws_filter.as_deref(), 60_000);
             for item in items {
-                let id = item.id.to_string();
+                let item_id = item.id;
+                let id = item_id.to_string();
                 let data = serde_json::to_string(&item).unwrap_or_else(|_| "{}".to_string());
                 let ev = Event::default().event("directive").id(id).data(data);
                 if tx.send(Ok(ev)).await.is_err() {
+                    state.release_directive_lease(item_id);
                     return;
                 }
             }
@@ -442,7 +541,7 @@ async fn bind_member_handler(
     Json(body): Json<BindMemberBody>,
 ) -> Result<Json<Value>, ApiError> {
     verify_request_auth(state.auth_mode(), &headers)?;
-    let ws = state.resolve_workspace(body.workspace.as_deref());
+    let ws = state.resolve_workspace_for_team(body.workspace.as_deref(), &body.team_id);
     let out = state.with_engine(&ws, |engine| {
         engine.bind_member_session(
             &body.team_id,
@@ -480,6 +579,7 @@ async fn bind_member_handler(
             None,
         );
     }
+    state.enqueue_directives(&ws, out.directives.clone());
     state.publish_event(&ws, Some(out.team.id.clone()), "member_bound");
     Ok(Json(json!({
         "ok": true,
@@ -535,6 +635,14 @@ async fn dispatch_tool_handler(
         .filter(|s| !s.is_empty())
         .unwrap_or("captain")
         .to_string();
+
+    if actor != "captain"
+        && hermes_teams_core::CAPTAIN_TOOL_NAMES.contains(&tool_name.as_str())
+    {
+        return Err(ApiError::from(hermes_teams_core::TeamsError::PermissionDenied(
+            format!("tool '{tool_name}' is restricted to captain (actor='{actor}')"),
+        )));
+    }
 
     match tool_name.as_str() {
         "agent_teams_create" => {
@@ -603,11 +711,21 @@ async fn dispatch_tool_handler(
         "agent_teams_claim_task" => {
             let team_id = extract_str(&env.args, "teamId", "team_id")?;
             let task_id = extract_str(&env.args, "taskId", "task_id")?;
-            let claimer = env
-                .args
-                .get("assignee")
-                .and_then(Value::as_str)
-                .map_or(actor, ToString::to_string);
+            let requested_assignee = env.args.get("assignee").and_then(Value::as_str);
+            let claimer = if actor == "captain" {
+                requested_assignee.map_or(actor, ToString::to_string)
+            } else {
+                if let Some(req) = requested_assignee {
+                    if !req.trim().is_empty() && req.trim() != actor {
+                        return Err(ApiError::from(
+                            hermes_teams_core::TeamsError::PermissionDenied(format!(
+                                "member '{actor}' cannot claim task for '{req}'"
+                            )),
+                        ));
+                    }
+                }
+                actor
+            };
             let out = state.with_engine(&ws, |engine| {
                 engine.claim_task_op(&team_id, &task_id, &claimer)
             })?;
@@ -618,7 +736,7 @@ async fn dispatch_tool_handler(
         "agent_teams_update_task" => {
             let mut val = env.args;
             if let Some(obj) = val.as_object_mut() {
-                obj.entry("actor").or_insert_with(|| Value::String(actor));
+                obj.insert("actor".to_string(), Value::String(actor));
             }
             let input: UpdateTaskInput = serde_json::from_value(val)?;
             let ev_team = input.team_id.clone();
@@ -652,7 +770,11 @@ async fn dispatch_tool_handler(
         "agent_teams_send_message" => {
             let mut val = env.args;
             if let Some(obj) = val.as_object_mut() {
-                obj.entry("from").or_insert_with(|| Value::String(actor));
+                if actor == "captain" {
+                    obj.entry("from").or_insert_with(|| Value::String(actor));
+                } else {
+                    obj.insert("from".to_string(), Value::String(actor));
+                }
             }
             let input: SendMessageInput = serde_json::from_value(val)?;
             let tid = input.team_id.clone();
@@ -689,6 +811,7 @@ async fn dispatch_tool_handler(
             let out = state.with_engine(&ws, |engine| {
                 engine.delete_and_archive(&team_id, reason.as_deref())
             })?;
+            state.clear_team_activity(&out.team.id);
             state.enqueue_directives(&ws, out.directives.clone());
             state.publish_event(&ws, Some(out.team.id.clone()), "team_archived");
             Ok(Json(compact_tool_output(&out, state.is_full_access())))
@@ -764,6 +887,7 @@ async fn plan_discard_handler(
     verify_request_auth(state.auth_mode(), &headers)?;
     let ws = state.resolve_workspace_for_team(body.workspace.as_deref(), &body.team_id);
     let out = state.with_engine(&ws, |engine| engine.discard_staged_plan(&body.team_id))?;
+    state.clear_team_activity(&out.team.id);
     state.enqueue_directives(&ws, out.directives.clone());
     state.publish_event(&ws, Some(out.team.id.clone()), "plan_discarded");
     Ok(Json(serde_json::to_value(out)?))
@@ -779,6 +903,7 @@ async fn team_halt_handler(
     let out = state.with_engine(&ws, |engine| {
         engine.halt_team(&body.team_id, body.reason.as_deref())
     })?;
+    state.mark_team_halted_activity(&body.team_id);
     state.enqueue_directives(&ws, out.directives.clone());
     state.publish_event(&ws, Some(out.team.id.clone()), "team_halted");
     Ok(Json(serde_json::to_value(out)?))

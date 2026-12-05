@@ -81,6 +81,19 @@ pub struct QueuedDirective {
     pub id: u64,
     pub workspace: String,
     pub directive: EngineDirective,
+    #[serde(skip)]
+    pub leased_until_ms: Option<u64>,
+}
+
+/// Outcome of checking the per-attempt auto-recovery guard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AutoRecoveryDecision {
+    /// First stalled exit for this `(team, member, task, attempt)` -> emit recovery.
+    FireRecovery,
+    /// Duplicate terminal telemetry for the same `subagent_id` -> ignore.
+    DuplicateTelemetry,
+    /// A second, different `subagent_id` also exited without closing the task -> escalate.
+    Exhausted,
 }
 
 #[derive(Debug)]
@@ -101,8 +114,8 @@ struct InnerState {
     known_workspaces: Mutex<Vec<PathBuf>>,
     /// In-memory ring buffer of live background agent activity + per-member runtime status.
     activity: Mutex<ActivityStore>,
-    /// One-shot auto-recovery guard keyed by `(team_id, member_name, task_id)`.
-    auto_recovered_tasks: Mutex<HashSet<(String, String, String)>>,
+    /// Per-attempt auto-recovery guard keyed by `(team_id, member_name, task_id, attempt_id) -> first_subagent_id`.
+    auto_recovered_tasks: Mutex<HashMap<(String, String, String, String), String>>,
     /// When enabled, new teams default to `approval: "automatic"` and `toolPolicy: "full"`.
     full_access: AtomicBool,
 }
@@ -132,7 +145,7 @@ impl AppState {
             events_tx,
             known_workspaces: Mutex::new(known),
             activity: Mutex::new(ActivityStore::default()),
-            auto_recovered_tasks: Mutex::new(HashSet::new()),
+            auto_recovered_tasks: Mutex::new(HashMap::new()),
             full_access: AtomicBool::new(Self::load_full_access()),
         }))
     }
@@ -367,6 +380,7 @@ impl AppState {
                     id,
                     workspace: ws_str.clone(),
                     directive: dir,
+                    leased_until_ms: None,
                 });
             }
             while guard.1.len() > 256 {
@@ -385,21 +399,6 @@ impl AppState {
         self.0.directive_tx.subscribe()
     }
 
-    /// Record a one-shot auto-recovery guard for `(team_id, member_name, task_id)`.
-    /// Returns `true` if this is the first recovery for that tuple, `false` if already recovered.
-    pub fn mark_auto_recovered(&self, team_id: &str, member_name: &str, task_id: &str) -> bool {
-        let mut guard = self
-            .0
-            .auto_recovered_tasks
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.insert((
-            team_id.to_string(),
-            member_name.to_string(),
-            task_id.to_string(),
-        ))
-    }
-
     pub fn drain_directives(&self, workspace_filter: Option<&str>) -> Vec<QueuedDirective> {
         let Ok(mut guard) = self.0.directive_queue.lock() else {
             return Vec::new();
@@ -416,6 +415,183 @@ impl AppState {
         }
         guard.1 = remaining;
         drained
+    }
+
+    /// Lease unleased (or expired-lease) directives for SSE delivery without deleting them until acknowledged.
+    pub fn lease_directives(
+        &self,
+        workspace_filter: Option<&str>,
+        lease_ms: u64,
+    ) -> Vec<QueuedDirective> {
+        let Ok(mut guard) = self.0.directive_queue.lock() else {
+            return Vec::new();
+        };
+        let now = hermes_teams_core::types::now_ms();
+        let filter = workspace_filter.map(str::trim).filter(|s| !s.is_empty());
+        let mut leased = Vec::new();
+        for item in &mut guard.1 {
+            let matches_ws = filter.is_none_or(|ws| item.workspace == ws);
+            let lease_expired = item.leased_until_ms.is_none_or(|until| until <= now);
+            if matches_ws && lease_expired {
+                item.leased_until_ms = Some(now.saturating_add(lease_ms));
+                leased.push(item.clone());
+            }
+        }
+        leased
+    }
+
+    /// Release a lease immediately when an SSE stream fails to send an event.
+    pub fn release_directive_lease(&self, id: u64) {
+        if let Ok(mut guard) = self.0.directive_queue.lock() {
+            for item in &mut guard.1 {
+                if item.id == id {
+                    item.leased_until_ms = None;
+                    break;
+                }
+            }
+        }
+        let next = self.0.directive_tx.borrow().wrapping_add(1);
+        let _ = self.0.directive_tx.send(next);
+    }
+
+    /// Permanently remove acknowledged directives from the queue.
+    pub fn ack_directives(&self, ids: &[u64]) -> usize {
+        if ids.is_empty() {
+            return 0;
+        }
+        let Ok(mut guard) = self.0.directive_queue.lock() else {
+            return 0;
+        };
+        let before = guard.1.len();
+        guard.1.retain(|item| !ids.contains(&item.id));
+        before.saturating_sub(guard.1.len())
+    }
+
+    /// Check/record per-attempt auto-recovery state.
+    pub fn check_or_record_auto_recovery(
+        &self,
+        team_id: &str,
+        member: &str,
+        task_id: &str,
+        attempt_id: &str,
+        subagent_id: Option<&str>,
+    ) -> AutoRecoveryDecision {
+        let key = (
+            team_id.to_string(),
+            member.to_string(),
+            task_id.to_string(),
+            attempt_id.to_string(),
+        );
+        let sid = subagent_id.unwrap_or("").trim().to_string();
+        let Ok(mut guard) = self.0.auto_recovered_tasks.lock() else {
+            return AutoRecoveryDecision::DuplicateTelemetry;
+        };
+        if let Some(prev_sid) = guard.get(&key) {
+            if sid.is_empty() || prev_sid == &sid {
+                AutoRecoveryDecision::DuplicateTelemetry
+            } else {
+                AutoRecoveryDecision::Exhausted
+            }
+        } else {
+            guard.insert(key, sid);
+            AutoRecoveryDecision::FireRecovery
+        }
+    }
+
+    /// Scan active teams across known workspaces (or one filtered workspace), recover stranded
+    /// tasks without duplicating already-queued or live subagents, and enqueue directives.
+    pub fn recover_workspaces(
+        &self,
+        ws_filter: Option<&Path>,
+        live_subagents: &HashSet<String>,
+        clear_errors_for_team: Option<&str>,
+    ) -> usize {
+        let workspaces: Vec<PathBuf> = if let Some(ws) = ws_filter {
+            vec![ws.to_path_buf()]
+        } else {
+            self.known_workspaces()
+        };
+
+        // Collect (team_id, task_id) already queued so we never duplicate recovery directives.
+        let mut queued_tasks_by_team: HashMap<String, HashSet<String>> = HashMap::new();
+        if let Ok(guard) = self.0.directive_queue.lock() {
+            for item in &guard.1 {
+                match &item.directive {
+                    EngineDirective::SpawnMember {
+                        team_id,
+                        task_id: Some(tid),
+                        ..
+                    }
+                    | EngineDirective::WakeMember {
+                        team_id,
+                        task_id: Some(tid),
+                        ..
+                    } => {
+                        queued_tasks_by_team
+                            .entry(team_id.clone())
+                            .or_default()
+                            .insert(tid.clone());
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let mut recovered_count = 0usize;
+        for ws in workspaces {
+            if !ws.is_dir() {
+                continue;
+            }
+            self.with_engine(&ws, |engine| {
+                let teams = engine.store().list_active_teams().unwrap_or_default();
+                for mut team in teams {
+                    if team.is_staged() || team.is_halted() {
+                        continue;
+                    }
+                    let mut dirty = false;
+                    if clear_errors_for_team == Some(team.id.as_str()) {
+                        for m in &mut team.members {
+                            if m.spawn_error.take().is_some() {
+                                dirty = true;
+                            }
+                        }
+                    }
+                    let skip_tasks = queued_tasks_by_team
+                        .get(&team.id)
+                        .cloned()
+                        .unwrap_or_default();
+                    let dirs = hermes_teams_core::scheduler::recover_stranded_tasks_filtered(
+                        &mut team,
+                        live_subagents,
+                        &skip_tasks,
+                    );
+                    if (!dirs.is_empty() || dirty) && engine.store().save_team(&team).is_ok() {
+                        recovered_count += dirs.len().max(usize::from(dirty));
+                        if !dirs.is_empty() {
+                            self.enqueue_directives(&ws, dirs);
+                        }
+                    }
+                }
+            });
+        }
+        recovered_count
+    }
+
+    pub fn mark_team_halted_activity(&self, team_id: &str) {
+        let ts = hermes_teams_core::types::now_ms();
+        let mut guard = self
+            .0
+            .activity
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for ((tid, _), entry) in &mut guard.runtime {
+            if tid == team_id {
+                entry.state = "cancelled".to_string();
+                entry.current_tool = None;
+                entry.current_tool_detail = None;
+                entry.updated_at = ts;
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -584,7 +760,7 @@ impl AppState {
         guard.events.remove(team_id);
         guard.runtime.retain(|(tid, _), _| tid != team_id);
         if let Ok(mut recovered) = self.0.auto_recovered_tasks.lock() {
-            recovered.retain(|(tid, _, _)| tid != team_id);
+            recovered.retain(|(tid, _, _, _), _| tid != team_id);
         }
     }
 }

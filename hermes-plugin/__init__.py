@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import urllib.parse
 import json
 import logging
 import os
@@ -169,11 +170,13 @@ def register(ctx: Any) -> None:
                     }
                 )
 
-            actor = str(
-                payload.pop("_actor", None)
-                or resolved_member
-                or ("member" if is_child else "captain")
-            )
+            raw_actor_override = payload.pop("_actor", None)
+            if is_child:
+                actor = str(resolved_member or "member").strip() or "member"
+                if actor.lower() == "captain":
+                    actor = "member"
+            else:
+                actor = str(raw_actor_override or resolved_member or "captain")
 
             if tool_name == "agent_teams_create":
                 payload.setdefault("captainSessionId", session_id)
@@ -238,13 +241,16 @@ def register(ctx: Any) -> None:
         if not health.get("ok"):
             return f"🦀 hermes-teamsd offline: {health.get('error', 'unreachable')}"
         ws = _resolve_workspace(ctx)
-        res = client._request("GET", f"/api/v1/state?workspace={ws}")
+        res = client._request(
+            "GET",
+            f"/api/v1/state?workspace={urllib.parse.quote(ws, safe='')}&include_archived=0",
+        )
         teams = res.get("teams") or []
-        archived = res.get("archived") or []
+        archived_count = res.get("archivedCount", len(res.get("archived") or []))
         if not teams:
             return (
                 f"🦀 **Hermes Agent Teams** online (v{health.get('version')}, uptime {health.get('uptimeSecs', 0)}s)\n"
-                f"No active teams in `{ws}` ({len(archived)} archived).\n"
+                f"No active teams in `{ws}` ({archived_count} archived).\n"
                 "Start one with `/agent-teams <goal>`."
             )
         lines = [f"🦀 **Hermes Agent Teams** — {len(teams)} active team(s):"]

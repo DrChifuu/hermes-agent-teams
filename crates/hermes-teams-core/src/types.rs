@@ -614,6 +614,8 @@ pub struct TeamState {
     pub escalated: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolution: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<u64>,
 }
 
 impl TeamState {
