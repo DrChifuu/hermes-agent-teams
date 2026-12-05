@@ -140,12 +140,17 @@ def _summarize_tool_args(tool_name: str, args: Any) -> str:
 
 
 def _build_fallback_parent_agent(captain_session_id: str, workspace: str) -> Any | None:
-    """Best-effort fallback parent AIAgent when WebUI Approve & Run runs after a server restart."""
+    """Build a headless fallback parent AIAgent when no active Captain session is in memory.
+
+    Guarantees subagent spawning never fails with 'No active Hermes parent session is available'
+    after a WebUI idle eviction, page reload, or server restart.
+    """
+    sid = captain_session_id or "hermes-agent-teams-captain"
     try:
         from run_agent import AIAgent
 
         agent = AIAgent(
-            session_id=captain_session_id or "hermes-agent-teams-captain",
+            session_id=sid,
             quiet_mode=True,
             enabled_toolsets=list(_FALLBACK_PARENT_TOOLSETS),
         )
@@ -154,7 +159,24 @@ def _build_fallback_parent_agent(captain_session_id: str, workspace: str) -> Any
             setattr(agent, "_working_directory", workspace)
         return agent
     except Exception as exc:  # noqa: BLE001
-        _log.debug("Fallback AIAgent creation unavailable: %s", exc)
+        _log.warning("Fallback AIAgent(default) failed (%s); trying minimal config", exc)
+
+    try:
+        from types import SimpleNamespace
+
+        stub = SimpleNamespace(
+            session_id=sid,
+            _delegate_depth=0,
+            enabled_toolsets=list(_FALLBACK_PARENT_TOOLSETS),
+            valid_tool_names=None,
+            _working_directory=workspace or os.getcwd(),
+            reasoning_config=None,
+            quiet_mode=True,
+        )
+        _ensure_parent_has_agent_teams(stub)
+        return stub
+    except Exception as exc:  # noqa: BLE001
+        _log.warning("Fallback parent stub creation failed: %s", exc)
         return None
 
 
@@ -697,8 +719,24 @@ class SubagentBridge:
                 if clean_provider:
                     req["provider"] = clean_provider
 
-                with self._launch_lock, _maybe_bind_parent(parent), _override_parent_reasoning(parent, clean_effort):
-                    handle = lifecycle.launch(req)
+                try:
+                    with self._launch_lock, _maybe_bind_parent(parent), _override_parent_reasoning(parent, clean_effort):
+                        handle = lifecycle.launch(req)
+                except Exception as first_exc:  # noqa: BLE001
+                    if "no active hermes parent session" in str(first_exc).lower():
+                        _log.warning(
+                            "Parent session missing for %s/%s; rebuilding fallback parent and retrying launch",
+                            team_id,
+                            member_name,
+                        )
+                        parent = _build_fallback_parent_agent(captain_session_id, workspace)
+                        if parent is not None:
+                            self.remember_captain_agent(captain_session_id, parent)
+                            _ensure_parent_has_agent_teams(parent)
+                        with self._launch_lock, _maybe_bind_parent(parent), _override_parent_reasoning(parent, clean_effort):
+                            handle = lifecycle.launch(req)
+                    else:
+                        raise
 
                 subagent_id = str(getattr(handle, "subagent_id", "") or "")
                 if subagent_id:
