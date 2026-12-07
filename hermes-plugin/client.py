@@ -183,6 +183,7 @@ class TeamsDaemonClient:
         self,
         workspace: str | None = None,
         *,
+        host: str | None = None,
         stop_event: threading.Event | None = None,
         read_timeout: float = 5.0,
     ) -> Iterator[dict[str, Any]]:
@@ -191,7 +192,12 @@ class TeamsDaemonClient:
         Uses a dedicated HTTP/1.1 connection so it never contends with regular JSON requests.
         Raises `StreamUnsupportedError` on HTTP 404/405 so callers can fall back to `/poll`.
         """
-        qs = f"?workspace={urllib.parse.quote(workspace)}" if workspace else ""
+        params: list[str] = []
+        if workspace:
+            params.append(f"workspace={urllib.parse.quote(workspace)}")
+        if host:
+            params.append(f"host={urllib.parse.quote(host)}")
+        qs = f"?{'&'.join(params)}" if params else ""
         full_path = f"{self._base_path}/api/v1/directives/stream{qs}"
         headers = self._headers(accept="text/event-stream", content_type=None)
         headers["Cache-Control"] = "no-cache"
@@ -323,8 +329,18 @@ class TeamsDaemonClient:
             payload["spawnError"] = spawn_error
         return self._request("POST", "/api/v1/members/bind", payload)
 
-    def poll_directives(self, workspace: str | None = None) -> list[dict[str, Any]]:
-        qs = f"?workspace={urllib.parse.quote(workspace)}" if workspace else ""
+    def poll_directives(
+        self,
+        workspace: str | None = None,
+        *,
+        host: str | None = None,
+    ) -> list[dict[str, Any]]:
+        params: list[str] = []
+        if workspace:
+            params.append(f"workspace={urllib.parse.quote(workspace)}")
+        if host:
+            params.append(f"host={urllib.parse.quote(host)}")
+        qs = f"?{'&'.join(params)}" if params else ""
         res = self._request("GET", f"/api/v1/directives/poll{qs}")
         items = res.get("directives")
         return items if isinstance(items, list) else []
@@ -341,6 +357,7 @@ class TeamsDaemonClient:
         workspace: str | None = None,
         team_id: str | None = None,
         active_subagent_ids: list[str] | None = None,
+        host: str | None = None,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {}
         if workspace:
@@ -349,6 +366,8 @@ class TeamsDaemonClient:
             payload["teamId"] = team_id
         if active_subagent_ids is not None:
             payload["activeSubagentIds"] = list(active_subagent_ids)
+        if host:
+            payload["host"] = host
         return self._request("POST", "/api/v1/recover", payload)
 
     def report_activity(

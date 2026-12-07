@@ -75,7 +75,7 @@ async fn main() {
 
     let auth_mode = AuthMode::from_env();
     let app_state = AppState::new(auth_mode, default_workspace.clone(), config);
-    let recovered = app_state.recover_workspaces(None, &std::collections::HashSet::new(), None);
+    let recovered = app_state.recover_workspaces(None, &std::collections::HashSet::new(), None, None);
     if recovered > 0 {
         info!(recovered, "recovered stranded team tasks on daemon startup");
     }

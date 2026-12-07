@@ -405,6 +405,8 @@ async fn post_activity_handler(
 struct PollQuery {
     #[serde(default)]
     workspace: Option<String>,
+    #[serde(default)]
+    host: Option<String>,
 }
 
 async fn poll_directives_handler(
@@ -413,7 +415,7 @@ async fn poll_directives_handler(
     Query(q): Query<PollQuery>,
 ) -> Result<Json<Value>, ApiError> {
     verify_request_auth(state.auth_mode(), &headers)?;
-    let items = state.drain_directives(q.workspace.as_deref());
+    let items = state.drain_directives(q.workspace.as_deref(), q.host.as_deref());
     Ok(Json(json!({ "ok": true, "directives": items })))
 }
 
@@ -443,6 +445,8 @@ struct RecoverBody {
     team_id: Option<String>,
     #[serde(default)]
     active_subagent_ids: Vec<String>,
+    #[serde(default)]
+    host: Option<String>,
 }
 
 async fn recover_handler(
@@ -466,6 +470,7 @@ async fn recover_handler(
         ws_opt.as_deref(),
         &live,
         body.team_id.as_deref(),
+        body.host.as_deref(),
     );
     if let Some(ws) = ws_opt {
         state.publish_event(&ws, body.team_id, "team_recovered");
@@ -483,6 +488,10 @@ async fn directives_sse_handler(
         .workspace
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
+    let host_filter = q
+        .host
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(64);
     let mut watch_rx = state.subscribe_directives();
 
@@ -491,7 +500,7 @@ async fn directives_sse_handler(
             // Mark current watch version as seen BEFORE draining so any concurrent enqueue
             // triggers `watch_rx.changed()` on the next iteration without lost wakeups.
             watch_rx.borrow_and_update();
-            let items = state.lease_directives(ws_filter.as_deref(), 60_000);
+            let items = state.lease_directives(ws_filter.as_deref(), host_filter.as_deref(), 60_000);
             for item in items {
                 let item_id = item.id;
                 let id = item_id.to_string();
@@ -508,6 +517,7 @@ async fn directives_sse_handler(
                         return;
                     }
                 }
+                () = tokio::time::sleep(Duration::from_secs(15)) => {}
                 () = tx.closed() => {
                     return;
                 }
@@ -812,7 +822,11 @@ async fn dispatch_tool_handler(
                 engine.delete_and_archive(&team_id, reason.as_deref())
             })?;
             state.clear_team_activity(&out.team.id);
-            state.enqueue_directives(&ws, out.directives.clone());
+            state.enqueue_directives_with_host(
+                &ws,
+                out.directives.clone(),
+                out.team.captain_host.as_deref(),
+            );
             state.publish_event(&ws, Some(out.team.id.clone()), "team_archived");
             Ok(Json(compact_tool_output(&out, state.is_full_access())))
         }
@@ -888,7 +902,11 @@ async fn plan_discard_handler(
     let ws = state.resolve_workspace_for_team(body.workspace.as_deref(), &body.team_id);
     let out = state.with_engine(&ws, |engine| engine.discard_staged_plan(&body.team_id))?;
     state.clear_team_activity(&out.team.id);
-    state.enqueue_directives(&ws, out.directives.clone());
+    state.enqueue_directives_with_host(
+        &ws,
+        out.directives.clone(),
+        out.team.captain_host.as_deref(),
+    );
     state.publish_event(&ws, Some(out.team.id.clone()), "plan_discarded");
     Ok(Json(serde_json::to_value(out)?))
 }
@@ -940,10 +958,16 @@ async fn team_delete_handler(
 ) -> Result<Json<Value>, ApiError> {
     verify_request_auth(state.auth_mode(), &headers)?;
     let ws = state.resolve_workspace_for_team(body.workspace.as_deref(), &body.team_id);
-    let directives = state.with_engine(&ws, |engine| {
-        engine.purge_team(&body.team_id, body.archived)
+    let (captain_host, directives) = state.with_engine(&ws, |engine| {
+        let host = engine
+            .store()
+            .load_team(&body.team_id)
+            .ok()
+            .and_then(|t| t.captain_host);
+        let dirs = engine.purge_team(&body.team_id, body.archived)?;
+        Ok::<_, hermes_teams_core::TeamsError>((host, dirs))
     })?;
-    state.enqueue_directives(&ws, directives);
+    state.enqueue_directives_with_host(&ws, directives, captain_host.as_deref());
     state.clear_team_activity(&body.team_id);
     state.publish_event(&ws, Some(body.team_id.clone()), "team_deleted");
     Ok(Json(json!({
@@ -1366,7 +1390,7 @@ mod tests {
         assert_eq!(st1, 200);
         assert_eq!(res1["autoRecovered"], true);
 
-        let drained = state.drain_directives(None);
+        let drained = state.drain_directives(None, None);
         assert_eq!(drained.len(), 1);
         match &drained[0].directive {
             EngineDirective::WakeMember {
@@ -1400,7 +1424,7 @@ mod tests {
         .await;
         assert_eq!(st2, 200);
         assert_eq!(res2["autoRecovered"], false);
-        assert!(state.drain_directives(None).is_empty());
+        assert!(state.drain_directives(None, None).is_empty());
 
         // 3. Complete all tasks, then send `succeeded` -> must NOT recover.
         state.with_engine(&ws, |engine| {
@@ -1436,7 +1460,111 @@ mod tests {
         .await;
         assert_eq!(st3, 200);
         assert_eq!(res3["autoRecovered"], false);
-        assert!(state.drain_directives(None).is_empty());
+        assert!(state.drain_directives(None, None).is_empty());
+
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[tokio::test]
+    async fn host_isolation_filters_directives_and_recovery() {
+        use crate::state::host_matches;
+        assert!(host_matches(Some("webui"), Some("webui")));
+        assert!(!host_matches(Some("webui"), Some("gateway")));
+        assert!(host_matches(None, Some("webui")));
+        assert!(!host_matches(None, Some("gateway")));
+        assert!(host_matches(Some("gateway"), Some("gateway")));
+        assert!(!host_matches(Some("gateway"), Some("webui")));
+        assert!(host_matches(Some("gateway"), None));
+        assert!(host_matches(None, None));
+
+        let ws = std::env::temp_dir().join(format!(
+            "hermes-host-iso-{}",
+            hermes_teams_core::types::now_ms()
+        ));
+        std::fs::create_dir_all(&ws).unwrap();
+        let state = AppState::new(AuthMode::Legacy, ws.clone(), TeamsConfig::default());
+
+        let mk_team = |name: &str, host: Option<&str>| {
+            state
+                .with_engine(&ws, |engine| {
+                    engine.create_team(CreateTeamInput {
+                        name: name.into(),
+                        description: None,
+                        captain_session_id: format!("cap-{name}"),
+                        captain_provider: None,
+                        captain_model: None,
+                        captain_reasoning_effort: None,
+                        captain_host: host.map(ToString::to_string),
+                        approval: Some("automatic".into()),
+                        members: vec![hermes_teams_core::operations::PlanMemberInput {
+                            name: "w1".into(),
+                            role: Some("dev".into()),
+                            provider: None,
+                            model: None,
+                            reasoning_effort: None,
+                            execution_prompt: None,
+                            tool_policy: None,
+                        }],
+                        tasks: vec![hermes_teams_core::operations::PlanTaskInput {
+                            id: Some("t1".into()),
+                            subject: "Task".into(),
+                            description: None,
+                            assignee: Some("w1".into()),
+                            dependencies: vec![],
+                            kind: None,
+                            objective: None,
+                            in_scope: None,
+                            out_of_scope: None,
+                            acceptance: None,
+                            verify: None,
+                            reviewed_task_id: None,
+                            coverage_of: None,
+                        }],
+                        review_policy: None,
+                        profile: None,
+                    })
+                })
+                .expect("create team")
+        };
+
+        let t_webui = mk_team("team-webui", Some("webui"));
+        let t_legacy = mk_team("team-legacy", None);
+        let t_gw = mk_team("team-gw", Some("gateway"));
+
+        state.enqueue_directives(&ws, t_webui.directives);
+        state.enqueue_directives(&ws, t_legacy.directives);
+        state.enqueue_directives(&ws, t_gw.directives);
+
+        let gw_dirs = state.drain_directives(None, Some("gateway"));
+        assert_eq!(gw_dirs.len(), 1);
+        assert_eq!(gw_dirs[0].target_host.as_deref(), Some("gateway"));
+
+        let webui_dirs = state.drain_directives(None, Some("webui"));
+        assert_eq!(webui_dirs.len(), 2);
+
+        // Age task timestamps so recovery grace window treats them as stranded.
+        for tid in [&t_webui.team.id, &t_legacy.team.id, &t_gw.team.id] {
+            state.with_engine(&ws, |engine| {
+                if let Ok(mut tm) = engine.store().load_team(tid) {
+                    for task in &mut tm.tasks {
+                        task.updated_at = 1;
+                        task.active_since = Some(1);
+                    }
+                    let _ = engine.store().save_team(&tm);
+                }
+            });
+        }
+
+        let rec_gw = state.recover_workspaces(
+            Some(&ws),
+            &std::collections::HashSet::new(),
+            None,
+            Some("gateway"),
+        );
+        assert_eq!(rec_gw, 1);
+
+        let all_dirs = state.drain_directives(None, None);
+        assert_eq!(all_dirs.len(), 1);
 
         let _ = std::fs::remove_dir_all(&ws);
     }

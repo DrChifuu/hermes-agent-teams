@@ -81,8 +81,34 @@ pub struct QueuedDirective {
     pub id: u64,
     pub workspace: String,
     pub directive: EngineDirective,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_host: Option<String>,
     #[serde(skip)]
     pub leased_until_ms: Option<u64>,
+}
+
+/// Multi-process isolation filter: determines whether a directive/team owned by `target_host`
+/// should be delivered to or recovered by a consumer running as `consumer_host`.
+#[must_use]
+pub fn host_matches(target_host: Option<&str>, consumer_host: Option<&str>) -> bool {
+    let consumer = consumer_host.map(str::trim).filter(|s| !s.is_empty());
+    let Some(c) = consumer else {
+        return true;
+    };
+    let target = target_host.map(str::trim).filter(|s| !s.is_empty());
+    match target {
+        Some(t) => c == t,
+        None => c == "webui",
+    }
+}
+
+fn directive_team_id(dir: &EngineDirective) -> &str {
+    match dir {
+        EngineDirective::SpawnMember { team_id, .. }
+        | EngineDirective::WakeMember { team_id, .. }
+        | EngineDirective::CancelMember { team_id, .. }
+        | EngineDirective::WakeCaptain { team_id, .. } => team_id.as_str(),
+    }
 }
 
 /// Outcome of checking the per-attempt auto-recovery guard.
@@ -368,18 +394,55 @@ impl AppState {
     }
 
     pub fn enqueue_directives(&self, workspace: &Path, directives: Vec<EngineDirective>) {
+        self.enqueue_directives_with_host(workspace, directives, None);
+    }
+
+    pub fn enqueue_directives_with_host(
+        &self,
+        workspace: &Path,
+        directives: Vec<EngineDirective>,
+        explicit_host: Option<&str>,
+    ) {
         if directives.is_empty() {
             return;
         }
+        let state_dir_opt = (!self.0.config.state_dir.is_empty())
+            .then_some(self.0.config.state_dir.as_str());
+        let store = TeamStore::for_workspace(workspace, state_dir_opt);
+        let mut host_cache: HashMap<String, Option<String>> = HashMap::new();
+        let explicit_norm = explicit_host
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
         let new_seq = if let Ok(mut guard) = self.0.directive_queue.lock() {
             let ws_str = workspace.to_string_lossy().to_string();
             for dir in directives {
+                let tid = directive_team_id(&dir);
+                let target_host = explicit_norm.clone().or_else(|| {
+                    host_cache
+                        .entry(tid.to_string())
+                        .or_insert_with(|| {
+                            store
+                                .load_team(tid)
+                                .ok()
+                                .and_then(|t| t.captain_host)
+                                .or_else(|| {
+                                    store.list_archived_teams().ok().and_then(|all| {
+                                        all.into_iter()
+                                            .find(|t| t.id == tid)
+                                            .and_then(|t| t.captain_host)
+                                    })
+                                })
+                        })
+                        .clone()
+                });
                 guard.0 += 1;
                 let id = guard.0;
                 guard.1.push_back(QueuedDirective {
                     id,
                     workspace: ws_str.clone(),
                     directive: dir,
+                    target_host,
                     leased_until_ms: None,
                 });
             }
@@ -399,7 +462,11 @@ impl AppState {
         self.0.directive_tx.subscribe()
     }
 
-    pub fn drain_directives(&self, workspace_filter: Option<&str>) -> Vec<QueuedDirective> {
+    pub fn drain_directives(
+        &self,
+        workspace_filter: Option<&str>,
+        host_filter: Option<&str>,
+    ) -> Vec<QueuedDirective> {
         let Ok(mut guard) = self.0.directive_queue.lock() else {
             return Vec::new();
         };
@@ -407,7 +474,9 @@ impl AppState {
         let mut drained = Vec::new();
         let mut remaining = VecDeque::new();
         while let Some(item) = guard.1.pop_front() {
-            if filter.is_none_or(|ws| item.workspace == ws) {
+            if filter.is_none_or(|ws| item.workspace == ws)
+                && host_matches(item.target_host.as_deref(), host_filter)
+            {
                 drained.push(item);
             } else {
                 remaining.push_back(item);
@@ -421,6 +490,7 @@ impl AppState {
     pub fn lease_directives(
         &self,
         workspace_filter: Option<&str>,
+        host_filter: Option<&str>,
         lease_ms: u64,
     ) -> Vec<QueuedDirective> {
         let Ok(mut guard) = self.0.directive_queue.lock() else {
@@ -431,8 +501,9 @@ impl AppState {
         let mut leased = Vec::new();
         for item in &mut guard.1 {
             let matches_ws = filter.is_none_or(|ws| item.workspace == ws);
+            let matches_host = host_matches(item.target_host.as_deref(), host_filter);
             let lease_expired = item.leased_until_ms.is_none_or(|until| until <= now);
-            if matches_ws && lease_expired {
+            if matches_ws && matches_host && lease_expired {
                 item.leased_until_ms = Some(now.saturating_add(lease_ms));
                 leased.push(item.clone());
             }
@@ -505,6 +576,7 @@ impl AppState {
         ws_filter: Option<&Path>,
         live_subagents: &HashSet<String>,
         clear_errors_for_team: Option<&str>,
+        host_filter: Option<&str>,
     ) -> usize {
         let workspaces: Vec<PathBuf> = if let Some(ws) = ws_filter {
             vec![ws.to_path_buf()]
@@ -568,6 +640,9 @@ impl AppState {
                 let teams = engine.store().list_active_teams().unwrap_or_default();
                 for mut team in teams {
                     if team.is_staged() || team.is_halted() {
+                        continue;
+                    }
+                    if !host_matches(team.captain_host.as_deref(), host_filter) {
                         continue;
                     }
                     if clear_errors_for_team.is_none() && team.escalated.unwrap_or(false) {

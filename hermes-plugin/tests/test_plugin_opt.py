@@ -275,7 +275,7 @@ class TestSubagentBridgeOptimization(unittest.TestCase):
 
         bridge.execute_directives = _fake_execute  # type: ignore[method-assign]
 
-        def _fake_stream(workspace=None, *, stop_event=None, read_timeout=5.0):
+        def _fake_stream(workspace=None, *, host=None, stop_event=None, read_timeout=5.0):
             yield {
                 "id": 7,
                 "workspace": "/tmp/proj",

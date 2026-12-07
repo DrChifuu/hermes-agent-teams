@@ -70,6 +70,7 @@ mod tests {
                 name: "harbor-stockroom".to_string(),
                 description: Some("Build inventory and receipt modules".to_string()),
                 captain_session_id: "sess-cap-1".to_string(),
+                captain_host: None,
                 profile: None,
                 approval: Some("manual".to_string()),
                 members: vec![
@@ -355,6 +356,7 @@ mod tests {
                 captain_provider: None,
                 captain_model: None,
                 captain_reasoning_effort: None,
+                captain_host: None,
             })
             .expect("create");
 
@@ -542,6 +544,7 @@ mod tests {
                 captain_provider: None,
                 captain_model: None,
                 captain_reasoning_effort: None,
+                captain_host: None,
             })
             .expect("create");
 
@@ -562,6 +565,7 @@ mod tests {
                 captain_provider: None,
                 captain_model: None,
                 captain_reasoning_effort: None,
+                captain_host: None,
             })
             .expect("edit plan");
 
@@ -579,6 +583,7 @@ mod tests {
                 captain_provider: None,
                 captain_model: None,
                 captain_reasoning_effort: None,
+                captain_host: None,
             })
             .expect("add bob");
         engine
@@ -694,6 +699,7 @@ mod tests {
                 captain_provider: None,
                 captain_model: None,
                 captain_reasoning_effort: None,
+                captain_host: None,
                 approval: Some("automatic".into()),
                 members: vec![PlanMemberInput {
                     name: "worker".into(),
@@ -764,6 +770,7 @@ mod tests {
                 captain_provider: None,
                 captain_model: None,
                 captain_reasoning_effort: None,
+                captain_host: None,
                 approval: Some("automatic".into()),
                 members: vec![PlanMemberInput {
                     name: "alpha".into(),
@@ -851,6 +858,7 @@ mod tests {
                 captain_provider: None,
                 captain_model: None,
                 captain_reasoning_effort: None,
+                captain_host: None,
                 approval: Some("manual".into()),
                 members: vec![PlanMemberInput {
                     name: "dev".into(),
@@ -931,6 +939,7 @@ mod tests {
                 captain_provider: None,
                 captain_model: None,
                 captain_reasoning_effort: None,
+                captain_host: None,
                 approval: Some("automatic".into()),
                 members: vec![
                     PlanMemberInput {

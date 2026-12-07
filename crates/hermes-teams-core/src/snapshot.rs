@@ -97,6 +97,8 @@ pub struct TeamSnapshot {
     pub captain_model: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub captain_reasoning_effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub captain_host: Option<String>,
     pub phase: TeamPhase,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub plan_review_state: Option<PlanReviewState>,
@@ -286,6 +288,7 @@ fn build_team_snapshot_with_dir(
         captain_provider: team.captain_provider.clone(),
         captain_model: team.captain_model.clone(),
         captain_reasoning_effort: team.captain_reasoning_effort.clone(),
+        captain_host: team.captain_host.clone(),
         phase: team.effective_phase(),
         plan_review_state: team.plan_review_state,
         archived,

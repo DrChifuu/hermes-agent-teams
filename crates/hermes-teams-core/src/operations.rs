@@ -105,6 +105,8 @@ pub struct CreateTeamInput {
     pub captain_model: Option<String>,
     #[serde(default)]
     pub captain_reasoning_effort: Option<String>,
+    #[serde(default)]
+    pub captain_host: Option<String>,
 }
 
 /// Input for `agent_teams_edit_plan`.
@@ -124,6 +126,8 @@ pub struct EditPlanInput {
     pub captain_model: Option<String>,
     #[serde(default)]
     pub captain_reasoning_effort: Option<String>,
+    #[serde(default)]
+    pub captain_host: Option<String>,
 }
 
 /// Input for `agent_teams_add_member`.
@@ -150,6 +154,8 @@ pub struct AddMemberInput {
     pub captain_model: Option<String>,
     #[serde(default)]
     pub captain_reasoning_effort: Option<String>,
+    #[serde(default)]
+    pub captain_host: Option<String>,
 }
 
 /// Input for updating an existing team member in-place (model, provider, reasoning effort, role, policy).
@@ -414,6 +420,12 @@ impl TeamEngine {
             escalated: None,
             resolution: None,
             updated_at: Some(now),
+            captain_host: input
+                .captain_host
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string),
         };
 
         self.apply_plan_members(

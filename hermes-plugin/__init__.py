@@ -108,11 +108,12 @@ def register(ctx: Any) -> None:
         ctx.get_config("sidecar_url", os.environ.get("HERMES_TEAMS_URL", "http://127.0.0.1:17890"))
         or "http://127.0.0.1:17890"
     )
-    auto_poll = bool(ctx.get_config("auto_poll_directives", True))
+    auto_poll_cfg = ctx.get_config("auto_poll_directives", True)
+    auto_poll = bool(auto_poll_cfg)
 
     client = TeamsDaemonClient(base_url=sidecar_url)
     bridge = SubagentBridge(ctx, client)
-    if auto_poll:
+    if auto_poll and (bridge.host_kind == "webui" or str(auto_poll_cfg).strip().lower() == "always"):
         bridge.start_poller()
 
     def make_handler(tool_name: str):
@@ -135,9 +136,6 @@ def register(ctx: Any) -> None:
             workspace = _resolve_workspace(ctx)
             session_id = _resolve_session_id(ctx, kwargs)
             parent_agent = kwargs.get("parent_agent")
-
-            if not is_child and parent_agent is not None:
-                bridge.remember_captain_agent(session_id, parent_agent)
 
             resolved_member: str | None = None
             task_id_kw = str(kwargs.get("task_id") or "")
@@ -170,6 +168,13 @@ def register(ctx: Any) -> None:
                     }
                 )
 
+            if not is_child:
+                if auto_poll:
+                    bridge.ensure_poller_started()
+                if parent_agent is not None:
+                    bridge.remember_captain_agent(session_id, parent_agent)
+                    bridge.remember_captain_profile(session_id, parent_agent)
+
             raw_actor_override = payload.pop("_actor", None)
             if is_child:
                 actor = str(resolved_member or "member").strip() or "member"
@@ -180,6 +185,7 @@ def register(ctx: Any) -> None:
 
             if tool_name == "agent_teams_create":
                 payload.setdefault("captainSessionId", session_id)
+                payload.setdefault("captainHost", bridge.host_kind)
                 cap_provider, cap_model, cap_effort = _resolve_captain_route(
                     kwargs, bridge=bridge, session_id=session_id
                 )

@@ -8,17 +8,139 @@ import json
 import logging
 import os
 import queue
+import sqlite3
+import sys
 import threading
 import time
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from typing import Any
 
 from .client import StreamConnectionError, StreamUnsupportedError, TeamsDaemonClient
 from .prompts import MEMBER_INSTRUCTIONS
 
 _log = logging.getLogger(__name__)
+
+_CAPTAIN_PROFILE_HOME_ATTR = "_agent_teams_profile_home"
+
+
+def _detect_host_runtime() -> str:
+    """Detect which Hermes host process owns this plugin instance (webui / gateway / cli)."""
+    explicit = (os.environ.get("HERMES_TEAMS_HOST_ID") or "").strip().lower()
+    if explicit:
+        return explicit
+    if (
+        os.environ.get("HERMES_WEBUI_PORT")
+        or os.environ.get("HERMES_WEBUI_HOST")
+        or "api.chat" in sys.modules
+        or "api.profiles" in sys.modules
+    ):
+        return "webui"
+    if (
+        os.environ.get("HERMES_SUPERVISED_CHILD")
+        or "gateway.run" in sys.modules
+        or "gateway" in sys.argv[1:3]
+    ):
+        return "gateway"
+    return "cli"
+
+
+def _active_profile_home() -> str | None:
+    try:
+        from hermes_constants import get_hermes_home
+
+        val = str(get_hermes_home() or "").strip()
+        if val:
+            return val
+    except Exception:  # noqa: BLE001
+        pass
+    env_home = (os.environ.get("HERMES_HOME") or "").strip()
+    return env_home or None
+
+
+def _stamp_agent_profile_home(agent: Any, home: str | None = None) -> str | None:
+    resolved = (home or _active_profile_home() or "").strip()
+    if resolved and agent is not None:
+        try:
+            setattr(agent, _CAPTAIN_PROFILE_HOME_ATTR, resolved)
+        except Exception:  # noqa: BLE001
+            pass
+    return resolved or None
+
+
+def _multiplex_active() -> bool:
+    try:
+        from agent.runtime_scope import is_multiplex_active
+
+        return bool(is_multiplex_active())
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _served_profile_homes() -> list[str]:
+    homes: list[str] = []
+    try:
+        from api.profiles import list_profile_homes  # type: ignore[import-not-found]
+
+        for h in list_profile_homes() or []:
+            s = str(h).strip()
+            if s and s not in homes:
+                homes.append(s)
+    except Exception:  # noqa: BLE001
+        pass
+    if not homes:
+        cur = _active_profile_home()
+        if cur:
+            homes.append(cur)
+    return homes
+
+
+def _session_owner_home(session_id: str) -> str | None:
+    sid = (session_id or "").strip()
+    if not sid:
+        return None
+    matches: list[str] = []
+    for home in _served_profile_homes():
+        root = Path(home)
+        found = False
+        db_path = root / "state.db"
+        if db_path.is_file():
+            try:
+                conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=0.5)
+                try:
+                    row = conn.execute(
+                        "SELECT 1 FROM sessions WHERE id = ? LIMIT 1", (sid,)
+                    ).fetchone()
+                    if row is not None:
+                        found = True
+                finally:
+                    conn.close()
+            except Exception:  # noqa: BLE001
+                pass
+        if not found:
+            sess_json = root / "webui" / "sessions" / f"{sid}.json"
+            if sess_json.is_file():
+                found = True
+        if found:
+            matches.append(home)
+    # Fail-closed if 0 or >1 profiles claim this session.
+    return matches[0] if len(matches) == 1 else None
+
+
+@contextlib.contextmanager
+def _captain_profile_scope(home: str | None):
+    if home and _multiplex_active():
+        try:
+            from agent.runtime_scope import bind_profile_scope
+
+            with bind_profile_scope(home):
+                yield
+            return
+        except Exception as exc:  # noqa: BLE001
+            _log.warning("bind_profile_scope(%s) failed: %s", home, exc)
+    yield
 
 
 @contextlib.contextmanager
@@ -181,6 +303,7 @@ def _build_fallback_parent_agent(captain_session_id: str, workspace: str) -> Any
         if db_provider and not getattr(agent, "provider", None):
             setattr(agent, "provider", db_provider)
         _ensure_parent_has_agent_teams(agent)
+        _stamp_agent_profile_home(agent)
         if workspace:
             setattr(agent, "_working_directory", workspace)
         return agent
@@ -205,6 +328,7 @@ def _build_fallback_parent_agent(captain_session_id: str, workspace: str) -> Any
             base_url=None,
         )
         _ensure_parent_has_agent_teams(stub)
+        _stamp_agent_profile_home(stub)
         return stub
     except Exception as exc:  # noqa: BLE001
         _log.warning("Fallback parent stub creation failed: %s", exc)
@@ -218,9 +342,16 @@ _PROCESS_BOOT_SYNCED = False
 class SubagentBridge:
     """Executes Rust core directives against native Hermes `ctx.subagent_lifecycle` and `delegate_task`."""
 
-    def __init__(self, ctx: Any, client: TeamsDaemonClient) -> None:
+    def __init__(
+        self,
+        ctx: Any,
+        client: TeamsDaemonClient,
+        *,
+        host_kind: str | None = None,
+    ) -> None:
         self.ctx = ctx
         self.client = client
+        self.host_kind: str = (host_kind or _detect_host_runtime()).strip() or "cli"
         self._handles: dict[str, Any] = {}  # subagent_id -> SubagentHandle
         # subagent_id -> (team_id, member_name, workspace, tool_filter, captain_session_id)
         self._member_lookup: dict[str, tuple[str, str, str, dict[str, Any] | None, str]] = {}
@@ -231,6 +362,7 @@ class SubagentBridge:
         # subagent_id -> (wake_directive, workspace) for P2P steers in case the child exits before reading them
         self._pending_steers: dict[str, tuple[dict[str, Any], str]] = {}
         self._captain_agents: dict[str, Any] = {}  # captain_session_id -> AIAgent
+        self._captain_homes: dict[str, str] = {}  # captain_session_id -> profile_home
         self._last_captain_agent: Any = None
         self._lock = threading.Lock()
         self._launch_lock = threading.Lock()
@@ -523,6 +655,56 @@ class SubagentBridge:
             pass
         return (None, None)
 
+    def remember_captain_profile(self, session_id: str, parent_agent: Any) -> str | None:
+        sid = (session_id or "").strip()
+        stamped = _stamp_agent_profile_home(parent_agent)
+        if not stamped and parent_agent is not None:
+            stamped = str(getattr(parent_agent, _CAPTAIN_PROFILE_HOME_ATTR, "") or "").strip() or None
+        if sid and stamped:
+            with self._lock:
+                self._captain_homes[sid] = stamped
+        return stamped
+
+    def _peek_parent_agent(self, captain_session_id: str) -> Any:
+        sid = (captain_session_id or "").strip()
+        with self._lock:
+            if sid and sid in self._captain_agents:
+                return self._captain_agents[sid]
+        return None
+
+    def resolve_captain_profile_home(
+        self,
+        captain_session_id: str,
+        parent: Any = None,
+    ) -> str | None:
+        sid = (captain_session_id or "").strip()
+        if parent is not None:
+            stamped = str(getattr(parent, _CAPTAIN_PROFILE_HOME_ATTR, "") or "").strip()
+            if stamped:
+                return stamped
+        if sid:
+            with self._lock:
+                cached = self._captain_homes.get(sid)
+            if cached:
+                return cached
+            peeked = self._peek_parent_agent(sid)
+            if peeked is not None:
+                stamped = str(getattr(peeked, _CAPTAIN_PROFILE_HOME_ATTR, "") or "").strip()
+                if stamped:
+                    return stamped
+            owner = _session_owner_home(sid)
+            if owner:
+                with self._lock:
+                    self._captain_homes[sid] = owner
+                return owner
+        return None if _multiplex_active() else _active_profile_home()
+
+    def ensure_poller_started(self) -> None:
+        with self._lock:
+            if self._poller_active and self._poller is not None and self._poller.is_alive():
+                return
+        self.start_poller()
+
     def start_poller(self) -> None:
         self._stop_event.clear()
         self._poller_active = True
@@ -604,6 +786,15 @@ class SubagentBridge:
                 self._terminal_reported = set(list(self._terminal_reported)[-256:])
 
     def _dispatch_stream_item(self, item: dict[str, Any]) -> None:
+        target_host = str(item.get("targetHost") or item.get("target_host") or "").strip()
+        if target_host and target_host != self.host_kind:
+            _log.debug(
+                "Ignoring directive %s targeted at host=%s (this host=%s)",
+                item.get("id"),
+                target_host,
+                self.host_kind,
+            )
+            return
         item_id = item.get("id")
         if item_id is not None:
             try:
@@ -625,7 +816,7 @@ class SubagentBridge:
             self.execute_directives([item], workspace=ws)
 
     def _poll_once(self) -> None:
-        queued = self.client.poll_directives()
+        queued = self.client.poll_directives(host=self.host_kind)
         for item in queued:
             if isinstance(item, dict):
                 self._dispatch_stream_item(item)
@@ -662,7 +853,10 @@ class SubagentBridge:
                                         live_ids_set.add(sid_val)
                             except Exception:  # noqa: BLE001
                                 pass
-                        self.client.recover_teams(active_subagent_ids=sorted(live_ids_set))
+                        self.client.recover_teams(
+                            active_subagent_ids=sorted(live_ids_set),
+                            host=self.host_kind,
+                        )
                     except Exception as exc:  # noqa: BLE001
                         _log.debug("hermes-agent-teams boot recovery sync error: %s", exc)
             if self._stream_unsupported:
@@ -676,7 +870,10 @@ class SubagentBridge:
 
             try:
                 received_any = False
-                for item in self.client.iter_directive_stream(stop_event=self._stop_event):
+                for item in self.client.iter_directive_stream(
+                    host=self.host_kind,
+                    stop_event=self._stop_event,
+                ):
                     received_any = True
                     backoff = 0.5
                     try:
@@ -892,6 +1089,42 @@ class SubagentBridge:
                 _log.warning("Failed executing directive %s: %s", kind, exc)
 
     def _launch_member_turn(
+        self,
+        *,
+        team_id: str,
+        captain_session_id: str,
+        member_name: str,
+        role: str,
+        provider: str | None,
+        model: str | None,
+        reasoning_effort: str | None = None,
+        execution_prompt: str | None,
+        tool_filter: dict[str, Any] | None,
+        goal_prompt: str,
+        workspace: str,
+    ) -> tuple[str, str | None]:
+        profile_home = self.resolve_captain_profile_home(captain_session_id)
+        if not profile_home and _multiplex_active():
+            return (
+                "",
+                f"Multiplexed runtime active but could not resolve profile home for captain session '{captain_session_id}' (fail-closed).",
+            )
+        with _captain_profile_scope(profile_home):
+            return self._launch_member_turn_scoped(
+                team_id=team_id,
+                captain_session_id=captain_session_id,
+                member_name=member_name,
+                role=role,
+                provider=provider,
+                model=model,
+                reasoning_effort=reasoning_effort,
+                execution_prompt=execution_prompt,
+                tool_filter=tool_filter,
+                goal_prompt=goal_prompt,
+                workspace=workspace,
+            )
+
+    def _launch_member_turn_scoped(
         self,
         *,
         team_id: str,
