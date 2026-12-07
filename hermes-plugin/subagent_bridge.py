@@ -918,10 +918,14 @@ class SubagentBridge:
             if not meta:
                 continue
             team_id, member_name, workspace, _tfilter, captain_sid = meta
-            parent = self._get_parent_agent(captain_sid, workspace)
+            profile_home = self.resolve_captain_profile_home(
+                captain_sid, self._peek_parent_agent(captain_sid)
+            )
             try:
-                with _maybe_bind_parent(parent):
-                    st = lifecycle.status(handle)
+                with _captain_profile_scope(profile_home):
+                    parent = self._get_parent_agent(captain_sid, workspace)
+                    with _maybe_bind_parent(parent):
+                        st = lifecycle.status(handle)
                 state_name = str(getattr(st.state, "value", st.state) or "").upper()
                 with self._lock:
                     self._status_errors.pop(sid, None)
@@ -1105,11 +1109,14 @@ class SubagentBridge:
         goal_prompt: str,
         workspace: str,
     ) -> tuple[str, str | None]:
-        profile_home = self.resolve_captain_profile_home(captain_session_id)
+        profile_home = self.resolve_captain_profile_home(
+            captain_session_id, self._peek_parent_agent(captain_session_id)
+        )
         if not profile_home and _multiplex_active():
             return (
                 "",
-                f"Multiplexed runtime active but could not resolve profile home for captain session '{captain_session_id}' (fail-closed).",
+                f"Cannot resolve the profile that owns Captain session {captain_session_id or '<unknown>'!r}; "
+                f"refusing to spawn member {member_name!r} outside a profile scope on this multiplexed gateway.",
             )
         with _captain_profile_scope(profile_home):
             return self._launch_member_turn_scoped(
@@ -1302,7 +1309,9 @@ class SubagentBridge:
         if not message:
             return
 
-        parent = self._get_parent_agent(captain_sid, workspace)
+        profile_home = self.resolve_captain_profile_home(
+            captain_sid, self._peek_parent_agent(captain_sid)
+        )
         lifecycle = getattr(self.ctx, "subagent_lifecycle", None)
         with self._lock:
             handle = self._handles.get(subagent_id)
@@ -1319,11 +1328,13 @@ class SubagentBridge:
         # 1. For live P2P messages (not a new task assignment), steer an actively running child.
         if not is_new_task_assignment and lifecycle is not None and handle is not None:
             try:
-                with _maybe_bind_parent(parent):
-                    if lifecycle.steer(handle, message):
-                        with self._lock:
-                            self._pending_steers[subagent_id] = (dict(d), workspace)
-                        return
+                with _captain_profile_scope(profile_home):
+                    parent = self._get_parent_agent(captain_sid, workspace)
+                    with _maybe_bind_parent(parent):
+                        if lifecycle.steer(handle, message):
+                            with self._lock:
+                                self._pending_steers[subagent_id] = (dict(d), workspace)
+                            return
             except Exception:  # noqa: BLE001
                 pass
 
@@ -1358,15 +1369,19 @@ class SubagentBridge:
         if not subagent_id:
             return
 
-        parent = self._get_parent_agent(captain_sid, workspace)
+        profile_home = self.resolve_captain_profile_home(
+            captain_sid, self._peek_parent_agent(captain_sid)
+        )
         lifecycle = getattr(self.ctx, "subagent_lifecycle", None)
         with self._lock:
             handle = self._handles.get(subagent_id)
 
         if lifecycle is not None and handle is not None:
             try:
-                with _maybe_bind_parent(parent):
-                    lifecycle.cancel(handle, reason=reason)
+                with _captain_profile_scope(profile_home):
+                    parent = self._get_parent_agent(captain_sid, workspace)
+                    with _maybe_bind_parent(parent):
+                        lifecycle.cancel(handle, reason=reason)
                 return
             except Exception:  # noqa: BLE001
                 pass

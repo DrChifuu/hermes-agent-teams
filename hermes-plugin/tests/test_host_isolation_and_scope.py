@@ -118,7 +118,7 @@ class TestHostIsolationAndScope(unittest.TestCase):
                 workspace="/tmp/ws",
             )
             self.assertEqual(sid, "")
-            self.assertIn("fail-closed", err or "")
+            self.assertIn("refusing to spawn", err or "")
 
         # When profile home is remembered, _captain_profile_scope binds it via agent.runtime_scope
         # and checks agent.secret_scope.is_multiplex_active.
