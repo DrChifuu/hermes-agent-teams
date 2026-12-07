@@ -681,4 +681,359 @@ mod tests {
             .resume_team("ops-team", "ready to continue")
             .expect("resume");
     }
+
+    #[test]
+    fn halt_update_member_resume_preserves_pending_tasks() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let engine = TeamEngine::new(TeamStore::for_workspace(dir.path(), None), TeamsConfig::default());
+        let created = engine
+            .create_team(CreateTeamInput {
+                name: "Pause Team".into(),
+                description: None,
+                captain_session_id: "cap-p1".into(),
+                captain_provider: None,
+                captain_model: None,
+                captain_reasoning_effort: None,
+                approval: Some("automatic".into()),
+                members: vec![PlanMemberInput {
+                    name: "worker".into(),
+                    role: Some("dev".into()),
+                    provider: Some("openai".into()),
+                    model: Some("old-model".into()),
+                    reasoning_effort: None,
+                    execution_prompt: None,
+                    tool_policy: None,
+                }],
+                tasks: vec![PlanTaskInput {
+                    id: Some("t1".into()),
+                    subject: "Task 1".into(),
+                    description: None,
+                    assignee: Some("worker".into()),
+                    dependencies: vec![],
+                    kind: None,
+                    objective: None,
+                    in_scope: None,
+                    out_of_scope: None,
+                    acceptance: None,
+                    verify: None,
+                    reviewed_task_id: None,
+                    coverage_of: None,
+                }],
+                review_policy: None,
+                profile: None,
+            })
+            .expect("create");
+        assert_eq!(created.team.tasks[0].status, TaskStatus::Claimed);
+
+        let halted = engine
+            .halt_team(&created.team.id, Some("switching model"))
+            .expect("halt");
+        assert_eq!(halted.team.tasks[0].status, TaskStatus::Pending);
+
+        engine
+            .update_member(crate::operations::UpdateMemberInput {
+                team_id: created.team.id.clone(),
+                name: "worker".into(),
+                role: None,
+                provider: Some("openai".into()),
+                model: Some("new-model".into()),
+                reasoning_effort: None,
+                tool_policy: None,
+            })
+            .expect("update_member");
+
+        let resumed = engine
+            .resume_team(&created.team.id, "model updated")
+            .expect("resume");
+        assert_eq!(resumed.team.tasks[0].status, TaskStatus::Claimed);
+        assert!(resumed
+            .directives
+            .iter()
+            .any(|d| matches!(d, EngineDirective::SpawnMember { .. })));
+    }
+
+    #[test]
+    fn cold_recovery_handles_empty_member_id_and_spawn_error_rollback() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let engine = TeamEngine::new(TeamStore::for_workspace(dir.path(), None), TeamsConfig::default());
+        let created = engine
+            .create_team(CreateTeamInput {
+                name: "Rec Team".into(),
+                description: None,
+                captain_session_id: "cap-r1".into(),
+                captain_provider: None,
+                captain_model: None,
+                captain_reasoning_effort: None,
+                approval: Some("automatic".into()),
+                members: vec![PlanMemberInput {
+                    name: "alpha".into(),
+                    role: Some("dev".into()),
+                    provider: None,
+                    model: None,
+                    reasoning_effort: None,
+                    execution_prompt: None,
+                    tool_policy: None,
+                }],
+                tasks: vec![PlanTaskInput {
+                    id: Some("t1".into()),
+                    subject: "Work".into(),
+                    description: None,
+                    assignee: Some("alpha".into()),
+                    dependencies: vec![],
+                    kind: None,
+                    objective: None,
+                    in_scope: None,
+                    out_of_scope: None,
+                    acceptance: None,
+                    verify: None,
+                    reviewed_task_id: None,
+                    coverage_of: None,
+                }],
+                review_policy: None,
+                profile: None,
+            })
+            .expect("create");
+
+        // Member has empty id (crashed before bind_member_session) -> must emit SpawnMember.
+        let mut team = engine.store().load_team(&created.team.id).unwrap();
+        let dirs = scheduler::recover_stranded_tasks(&mut team);
+        assert!(dirs
+            .iter()
+            .any(|d| matches!(d, EngineDirective::SpawnMember { member_name, .. } if member_name == "alpha")));
+
+        // Bind valid subagent, then send stale spawn_error from another id -> ignored.
+        engine
+            .bind_member_session(&created.team.id, "alpha", "sub-new", None)
+            .expect("bind");
+        let stale = engine
+            .bind_member_session(
+                &created.team.id,
+                "alpha",
+                "sub-old",
+                Some("old boom".into()),
+            )
+            .expect("stale");
+        assert_eq!(stale.directives.len(), 0);
+        assert_eq!(stale.team.find_member("alpha").unwrap().id, "sub-new");
+
+        // Valid spawn_error for current subagent -> stops timer, clears id, emits WakeCaptain.
+        let err_out = engine
+            .bind_member_session(
+                &created.team.id,
+                "alpha",
+                "sub-new",
+                Some("quota exceeded".into()),
+            )
+            .expect("err");
+        assert_eq!(err_out.team.find_member("alpha").unwrap().id, "");
+        assert!(err_out.team.tasks[0].active_since.is_none());
+        assert_eq!(err_out.team.tasks[0].status, TaskStatus::Pending);
+        assert!(err_out
+            .directives
+            .iter()
+            .any(|d| matches!(d, EngineDirective::WakeCaptain { .. })));
+
+        // schedule_ready_tasks must skip member with spawn_error.
+        let mut t2 = err_out.team;
+        let sched = scheduler::schedule_ready_tasks(&mut t2);
+        assert_eq!(sched.claimed.len(), 0);
+    }
+
+    #[test]
+    fn update_task_rejects_pending_staged_halted_and_missing_attempt() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let engine = TeamEngine::new(TeamStore::for_workspace(dir.path(), None), TeamsConfig::default());
+        let staged = engine
+            .create_team(CreateTeamInput {
+                name: "Guard Team".into(),
+                description: None,
+                captain_session_id: "cap-g1".into(),
+                captain_provider: None,
+                captain_model: None,
+                captain_reasoning_effort: None,
+                approval: Some("manual".into()),
+                members: vec![PlanMemberInput {
+                    name: "dev".into(),
+                    role: Some("dev".into()),
+                    provider: None,
+                    model: None,
+                    reasoning_effort: None,
+                    execution_prompt: None,
+                    tool_policy: None,
+                }],
+                tasks: vec![PlanTaskInput {
+                    id: Some("t1".into()),
+                    subject: "Work".into(),
+                    description: None,
+                    assignee: Some("dev".into()),
+                    dependencies: vec![],
+                    kind: None,
+                    objective: None,
+                    in_scope: None,
+                    out_of_scope: None,
+                    acceptance: None,
+                    verify: None,
+                    reviewed_task_id: None,
+                    coverage_of: None,
+                }],
+                review_policy: None,
+                profile: None,
+            })
+            .expect("create");
+
+        let res_staged = engine.update_task(
+            UpdateTaskInput {
+                team_id: staged.team.id.clone(),
+                task_id: "t1".into(),
+                status: TaskStatus::Completed,
+                output: Some("x".into()),
+                attempt_id: None,
+                actor: "captain".into(),
+                verdict: None,
+                findings: None,
+                changed_paths: None,
+                acceptance_results: None,
+                commands_run: None,
+            },
+            Some(dir.path()),
+        );
+        assert!(matches!(res_staged, Err(TeamsError::TeamStaged(_))));
+
+        engine.approve_team(&staged.team.id).expect("approve");
+        let res_pending = engine.update_task(
+            UpdateTaskInput {
+                team_id: staged.team.id.clone(),
+                task_id: "t1".into(),
+                status: TaskStatus::Pending,
+                output: None,
+                attempt_id: None,
+                actor: "captain".into(),
+                verdict: None,
+                findings: None,
+                changed_paths: None,
+                acceptance_results: None,
+                commands_run: None,
+            },
+            Some(dir.path()),
+        );
+        assert!(matches!(res_pending, Err(TeamsError::InvalidInput(_))));
+    }
+
+    #[test]
+    fn review_limit_escalation_and_deadlock_wake_captain() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let engine = TeamEngine::new(TeamStore::for_workspace(dir.path(), None), TeamsConfig::default());
+        let created = engine
+            .create_team(CreateTeamInput {
+                name: "Escalate Team".into(),
+                description: None,
+                captain_session_id: "cap-esc".into(),
+                captain_provider: None,
+                captain_model: None,
+                captain_reasoning_effort: None,
+                approval: Some("automatic".into()),
+                members: vec![
+                    PlanMemberInput {
+                        name: "dev".into(),
+                        role: Some("engineer".into()),
+                        provider: None,
+                        model: None,
+                        reasoning_effort: None,
+                        execution_prompt: None,
+                        tool_policy: None,
+                    },
+                    PlanMemberInput {
+                        name: "rev".into(),
+                        role: Some("reviewer".into()),
+                        provider: None,
+                        model: None,
+                        reasoning_effort: None,
+                        execution_prompt: None,
+                        tool_policy: None,
+                    },
+                ],
+                tasks: vec![
+                    PlanTaskInput {
+                        id: Some("t1".into()),
+                        subject: "Review round 1".into(),
+                        description: None,
+                        assignee: Some("rev".into()),
+                        dependencies: vec![],
+                        kind: Some(TaskKind::Review),
+                        objective: Some("Audit".into()),
+                        in_scope: None,
+                        out_of_scope: None,
+                        acceptance: Some(vec!["clean".into()]),
+                        verify: None,
+                        reviewed_task_id: None,
+                        coverage_of: None,
+                    },
+                    PlanTaskInput {
+                        id: Some("t2".into()),
+                        subject: "Consolidate".into(),
+                        description: None,
+                        assignee: Some("dev".into()),
+                        dependencies: vec!["t1".into()],
+                        kind: Some(TaskKind::Integration),
+                        objective: Some("Consolidate final delivery".into()),
+                        in_scope: None,
+                        out_of_scope: None,
+                        acceptance: Some(vec!["all verified".into()]),
+                        verify: None,
+                        reviewed_task_id: None,
+                        coverage_of: None,
+                    },
+                ],
+                review_policy: Some(crate::types::ReviewPolicy {
+                    requirements_min_rounds: None,
+                    requirements_max_rounds: None,
+                    code_max_rounds: Some(1),
+                    max_repair_attempts: None,
+                    required_reviewers: None,
+                }),
+                profile: None,
+            })
+            .expect("create");
+
+        let att = created.team.tasks[0].attempt_id.clone();
+        let failed = engine
+            .update_task(
+                UpdateTaskInput {
+                    team_id: created.team.id.clone(),
+                    task_id: "t1".into(),
+                    status: TaskStatus::Failed,
+                    output: Some("blocking finding".into()),
+                    attempt_id: att,
+                    actor: "rev".into(),
+                    verdict: Some(ReviewVerdict::NeedsRevision),
+                    findings: Some(vec![ReviewFinding {
+                        id: "F1".into(),
+                        severity: FindingSeverity::High,
+                        file: Some("a.rs".into()),
+                        line: Some(1),
+                        problem: "bad".into(),
+                        required_fix: "fix".into(),
+                        resolved: None,
+                    }]),
+                    changed_paths: None,
+                    acceptance_results: None,
+                    commands_run: None,
+                },
+                Some(dir.path()),
+            )
+            .expect("fail review at ceiling");
+
+        assert_eq!(failed.team.escalated, Some(true));
+        // t2 is still Pending waiting on failed t1, yet Captain MUST be woken!
+        assert_eq!(failed.team.tasks[1].status, TaskStatus::Pending);
+        let wake_msg = failed.directives.iter().find_map(|d| match d {
+            EngineDirective::WakeCaptain { message, .. } => Some(message.clone()),
+            _ => None,
+        });
+        assert!(
+            wake_msg.as_deref().unwrap_or("").to_lowercase().contains("escalat"),
+            "expected escalation WakeCaptain directive, got {:?}",
+            failed.directives
+        );
+    }
 }

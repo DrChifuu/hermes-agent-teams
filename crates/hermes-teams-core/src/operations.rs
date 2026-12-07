@@ -413,6 +413,7 @@ impl TeamEngine {
             review_policy,
             escalated: None,
             resolution: None,
+            updated_at: Some(now),
         };
 
         self.apply_plan_members(
@@ -426,8 +427,12 @@ impl TeamEngine {
 
         let mut directives = Vec::new();
         if automatic {
-            let sched = schedule_ready_tasks(&mut team);
-            directives.extend(sched.directives);
+            if team.tasks.is_empty() {
+                directives.extend(build_spawn_directives(&team));
+            } else {
+                let sched = schedule_ready_tasks(&mut team);
+                directives.extend(sched.directives);
+            }
         }
 
         self.store.save_team(&team)?;
@@ -680,26 +685,63 @@ impl TeamEngine {
             .tasks
             .iter()
             .any(|t| t.assignee.as_deref() == Some(member_name) && t.status.is_active());
+        let is_halted = team.is_halted();
         let member = team
             .find_member_mut(member_name)
             .ok_or_else(|| TeamsError::MemberNotFound(member_name.to_string()))?;
 
         if let Some(err) = spawn_error {
-            member.spawn_error = Some(err);
+            let clean_sid = subagent_id.trim();
+            // Ignore stale spawn_error from an obsolete subagent_id or a halted/removed member.
+            if is_halted
+                || member.status == MemberStatus::Removed
+                || (!clean_sid.is_empty() && !member.id.is_empty() && member.id != clean_sid)
+            {
+                return Ok(OperationOutput {
+                    summary: format!(
+                        "Ignored stale spawn error for member '{member_name}' (subagent='{clean_sid}')."
+                    ),
+                    team,
+                    directives: Vec::new(),
+                    extra: BTreeMap::new(),
+                });
+            }
+            let now = now_ms();
+            member.spawn_error = Some(err.clone());
             member.status = MemberStatus::Idle;
-            // Release any active task back to pending if initial spawn failed.
+            member.id.clear();
+            // Release any active task back to pending and stop its work timer.
+            let mut released_tasks = Vec::new();
             for t in &mut team.tasks {
                 if t.assignee.as_deref() == Some(member_name) && t.status.is_active() {
                     t.status = TaskStatus::Pending;
+                    t.stop_work_timer(now);
                     t.attempt_id = None;
-                    t.updated_at = now_ms();
+                    t.updated_at = now;
+                    released_tasks.push(t.id.clone());
                 }
             }
+            let sched = schedule_ready_tasks(&mut team);
+            let mut directives = sched.directives;
+            let captain_sid = team.captain_session_id.clone();
+            let team_id_owned = team.id.clone();
+            let released_note = if released_tasks.is_empty() {
+                String::new()
+            } else {
+                format!(" Released tasks back to pending: {}.", released_tasks.join(", "))
+            };
+            directives.push(EngineDirective::WakeCaptain {
+                team_id: team_id_owned,
+                captain_session_id: captain_sid,
+                message: format!(
+                    "[Spawn Error] Member '{member_name}' failed: {err}.{released_note}"
+                ),
+            });
             self.store.save_team(&team)?;
             return Ok(OperationOutput {
                 summary: format!("Recorded spawn error for member '{member_name}'."),
                 team,
-                directives: Vec::new(),
+                directives,
                 extra: BTreeMap::new(),
             });
         }
@@ -735,16 +777,8 @@ impl TeamEngine {
                 "member name must be non-empty and cannot be 'captain'".to_string(),
             ));
         }
-        if team.find_member(name).is_some() {
-            // If the team is paused/halted or the existing member is idle/errored, update it
-            // in-place instead of forcing the caller to create duplicate mini-agents.
-            let can_update_in_place = team.is_halted()
-                || team.is_staged()
-                || team
-                    .find_member(name)
-                    .map(|m| m.status != MemberStatus::Working || m.spawn_error.is_some())
-                    .unwrap_or(false);
-            if can_update_in_place {
+        if let Some(existing) = team.find_member(name) {
+            if existing.status != MemberStatus::Removed {
                 return self.update_member(UpdateMemberInput {
                     team_id: input.team_id,
                     name: name.to_string(),
@@ -1079,6 +1113,17 @@ impl TeamEngine {
         workspace: Option<&Path>,
     ) -> Result<OperationOutput> {
         let mut team = self.store.load_team(&input.team_id)?;
+        if team.is_staged() {
+            return Err(TeamsError::TeamStaged(team.id));
+        }
+        if team.is_halted() {
+            return Err(TeamsError::TeamHalted(team.id));
+        }
+        if input.status == TaskStatus::Pending {
+            return Err(TeamsError::InvalidInput(
+                "update_task cannot transition a task back to pending".to_string(),
+            ));
+        }
         let task_snapshot = team
             .find_task(&input.task_id)
             .ok_or_else(|| TeamsError::TaskNotFound(input.task_id.clone()))?
@@ -1093,21 +1138,34 @@ impl TeamEngine {
 
         // Enforce attempt_id capability on member updates so stale/revoked attempts cannot overwrite results.
         if input.actor != "captain" {
+            if !task_snapshot.status.is_active() {
+                return Err(TeamsError::PermissionDenied(format!(
+                    "task '{}' is not active (status={})",
+                    input.task_id, task_snapshot.status
+                )));
+            }
             if task_snapshot.assignee.as_deref() != Some(input.actor.as_str()) {
                 return Err(TeamsError::PermissionDenied(format!(
                     "member '{}' does not own task '{}'",
                     input.actor, input.task_id
                 )));
             }
-            if let Some(expected_aid) = task_snapshot.attempt_id.as_deref() {
-                let actual_aid = input.attempt_id.as_deref().unwrap_or("");
-                if actual_aid != expected_aid {
-                    return Err(TeamsError::StaleAttempt {
-                        task_id: input.task_id.clone(),
-                        expected: expected_aid.to_string(),
-                        actual: actual_aid.to_string(),
-                    });
-                }
+            let expected_aid = task_snapshot
+                .attempt_id
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| TeamsError::StaleAttempt {
+                    task_id: input.task_id.clone(),
+                    expected: "<active-attempt>".to_string(),
+                    actual: input.attempt_id.clone().unwrap_or_default(),
+                })?;
+            let actual_aid = input.attempt_id.as_deref().unwrap_or("");
+            if actual_aid != expected_aid {
+                return Err(TeamsError::StaleAttempt {
+                    task_id: input.task_id.clone(),
+                    expected: expected_aid.to_string(),
+                    actual: actual_aid.to_string(),
+                });
             }
         }
 
@@ -1180,6 +1238,7 @@ impl TeamEngine {
                 }
             }
 
+            let was_escalated = team.escalated.unwrap_or(false);
             if input.status == TaskStatus::Failed {
                 spawned_loop = maybe_spawn_repair_loop(&mut team, &input.task_id);
             }
@@ -1187,9 +1246,26 @@ impl TeamEngine {
             let sched = schedule_ready_tasks(&mut team);
             directives.extend(sched.directives);
 
-            // Notify captain when all tasks reach a terminal state.
+            // Notify captain when all tasks reach a terminal state, when review escalation triggers,
+            // or when the DAG reaches a deadlock (no active tasks and remaining pending tasks depend
+            // on failed/cancelled tasks).
             let all_done =
                 !team.tasks.is_empty() && team.tasks.iter().all(|t| t.status.is_terminal());
+            let newly_escalated = !was_escalated && team.escalated.unwrap_or(false);
+            let active_count = team.tasks.iter().filter(|t| t.status.is_active()).count();
+            let blocked_pending: Vec<String> = team
+                .tasks
+                .iter()
+                .filter(|t| t.status == TaskStatus::Pending)
+                .map(|t| t.id.clone())
+                .collect();
+            let deadlocked = !all_done
+                && !blocked_pending.is_empty()
+                && active_count == 0
+                && directives.is_empty()
+                && spawned_loop.is_empty()
+                && !team.is_halted();
+
             if all_done {
                 directives.push(EngineDirective::WakeCaptain {
                     team_id: team.id.clone(),
@@ -1198,6 +1274,33 @@ impl TeamEngine {
                         "All {} tasks in team '{}' have finished. Review results with agent_teams_status and deliver your consolidated final report. Do NOT call agent_teams_delete automatically — leave the team open so the user can inspect the Resolution tab and close/delete it manually.",
                         team.tasks.len(),
                         team.name
+                    ),
+                });
+            } else if newly_escalated {
+                directives.push(EngineDirective::WakeCaptain {
+                    team_id: team.id.clone(),
+                    captain_session_id: team.captain_session_id.clone(),
+                    message: format!(
+                        "Team '{}' escalated to Captain: review task '{}' reached the review-round limit (needs_revision). Pending downstream tasks ({}) are blocked until you intervene. Inspect with agent_teams_status and decide next steps.",
+                        team.name,
+                        input.task_id,
+                        if blocked_pending.is_empty() {
+                            "none".to_string()
+                        } else {
+                            blocked_pending.join(", ")
+                        }
+                    ),
+                });
+            } else if deadlocked {
+                directives.push(EngineDirective::WakeCaptain {
+                    team_id: team.id.clone(),
+                    captain_session_id: team.captain_session_id.clone(),
+                    message: format!(
+                        "Team '{}' escalated (DAG deadlock): task '{}' ended as '{}', no active tasks remain, and pending tasks ({}) are blocked on unsatisfied dependencies. Inspect with agent_teams_status and intervene.",
+                        team.name,
+                        input.task_id,
+                        input.status,
+                        blocked_pending.join(", ")
                     ),
                 });
             }
@@ -1338,44 +1441,46 @@ impl TeamEngine {
                 captain_session_id: team.captain_session_id.clone(),
                 message: format!("[Team message from {}]: {}", msg.from, msg.content),
             });
-        } else if let Some(member) = team.find_member(&msg.to) {
-            if member.status != MemberStatus::Removed {
-                let role = member
-                    .role
-                    .clone()
-                    .unwrap_or_else(|| "teammate".to_string());
-                let body = format!("[Direct message from {}]: {}", msg.from, msg.content);
-                if member.id.is_empty() {
-                    directives.push(EngineDirective::SpawnMember {
-                        team_id: team.id.clone(),
-                        captain_session_id: team.captain_session_id.clone(),
-                        member_name: member.name.clone(),
-                        role,
-                        provider: member.provider.clone(),
-                        model: member.model.clone(),
-                        reasoning_effort: member.reasoning_effort.clone(),
-                        execution_prompt: member.execution_prompt.clone(),
-                        tool_filter: member.tool_filter.clone(),
-                        task_id: input.task_id,
-                        attempt_id: input.attempt_id,
-                        initial_prompt: body,
-                    });
-                } else {
-                    directives.push(EngineDirective::WakeMember {
-                        team_id: team.id.clone(),
-                        captain_session_id: team.captain_session_id.clone(),
-                        member_name: member.name.clone(),
-                        role,
-                        provider: member.provider.clone(),
-                        model: member.model.clone(),
-                        reasoning_effort: member.reasoning_effort.clone(),
-                        execution_prompt: member.execution_prompt.clone(),
-                        tool_filter: member.tool_filter.clone(),
-                        subagent_id: member.id.clone(),
-                        task_id: input.task_id,
-                        attempt_id: input.attempt_id,
-                        message: body,
-                    });
+        } else if !team.is_staged() && !team.is_halted() {
+            if let Some(member) = team.find_member(&msg.to) {
+                if member.status != MemberStatus::Removed {
+                    let role = member
+                        .role
+                        .clone()
+                        .unwrap_or_else(|| "teammate".to_string());
+                    let body = format!("[Direct message from {}]: {}", msg.from, msg.content);
+                    if member.id.is_empty() {
+                        directives.push(EngineDirective::SpawnMember {
+                            team_id: team.id.clone(),
+                            captain_session_id: team.captain_session_id.clone(),
+                            member_name: member.name.clone(),
+                            role,
+                            provider: member.provider.clone(),
+                            model: member.model.clone(),
+                            reasoning_effort: member.reasoning_effort.clone(),
+                            execution_prompt: member.execution_prompt.clone(),
+                            tool_filter: member.tool_filter.clone(),
+                            task_id: input.task_id,
+                            attempt_id: input.attempt_id,
+                            initial_prompt: body,
+                        });
+                    } else {
+                        directives.push(EngineDirective::WakeMember {
+                            team_id: team.id.clone(),
+                            captain_session_id: team.captain_session_id.clone(),
+                            member_name: member.name.clone(),
+                            role,
+                            provider: member.provider.clone(),
+                            model: member.model.clone(),
+                            reasoning_effort: member.reasoning_effort.clone(),
+                            execution_prompt: member.execution_prompt.clone(),
+                            tool_filter: member.tool_filter.clone(),
+                            subagent_id: member.id.clone(),
+                            task_id: input.task_id,
+                            attempt_id: input.attempt_id,
+                            message: body,
+                        });
+                    }
                 }
             }
         }
@@ -1461,25 +1566,37 @@ impl TeamEngine {
         let captain_sid = team.captain_session_id.clone();
         let mut directives = Vec::new();
         for member in &mut team.members {
-            if member.status != MemberStatus::Removed && !member.id.is_empty() {
-                directives.push(EngineDirective::CancelMember {
-                    team_id: team.id.clone(),
-                    captain_session_id: captain_sid.clone(),
-                    member_name: member.name.clone(),
-                    subagent_id: member.id.clone(),
-                    reason: reason.unwrap_or("team halted by user").to_string(),
-                });
-            }
-            if member.status == MemberStatus::Working {
-                member.status = MemberStatus::Idle;
+            if member.status != MemberStatus::Removed {
+                if !member.id.is_empty() {
+                    directives.push(EngineDirective::CancelMember {
+                        team_id: team.id.clone(),
+                        captain_session_id: captain_sid.clone(),
+                        member_name: member.name.clone(),
+                        subagent_id: member.id.clone(),
+                        reason: reason.unwrap_or("team halted by user").to_string(),
+                    });
+                    member.id.clear();
+                }
+                if member.status == MemberStatus::Working {
+                    member.status = MemberStatus::Idle;
+                }
             }
         }
 
+        // Preserve pending work across pause/resume: never cancel non-terminal tasks.
         for task in &mut team.tasks {
-            if !task.status.is_terminal() {
-                task.status = TaskStatus::Cancelled;
+            if task.status == TaskStatus::Pending {
+                task.stop_work_timer(now);
+            } else if task.status.is_active() {
+                if let (Some(assignee), Some(old_aid)) =
+                    (task.assignee.as_deref(), task.attempt_id.as_deref())
+                {
+                    let _ = crate::mailbox::discard_for_attempt(&self.store, &team.id, assignee, Some(old_aid));
+                }
+                task.status = TaskStatus::Pending;
                 task.stop_work_timer(now);
                 task.attempt_id = None;
+                task.reassigning = None;
                 task.updated_at = now;
             }
         }
@@ -1599,13 +1716,15 @@ impl TeamEngine {
                 subagent_id: old_subagent_id,
                 reason: format!("member '{name}' model/effort updated in-place"),
             });
-            // Release any active task held by the cancelled turn so it re-dispatches cleanly on the new model.
-            for t in &mut team.tasks {
-                if t.assignee.as_deref() == Some(name) && t.status.is_active() {
-                    t.status = TaskStatus::Pending;
-                    t.attempt_id = None;
-                    t.updated_at = now_ms();
-                }
+        }
+        // Unconditionally release any active task held by this member so it re-dispatches cleanly on the new model.
+        let now = now_ms();
+        for t in &mut team.tasks {
+            if t.assignee.as_deref() == Some(name) && t.status.is_active() {
+                t.status = TaskStatus::Pending;
+                t.stop_work_timer(now);
+                t.attempt_id = None;
+                t.updated_at = now;
             }
         }
 
@@ -1623,7 +1742,8 @@ impl TeamEngine {
         })
     }
 
-    /// Persist a consolidated final resolution summary for a team (shown in the WebUI Resolution tab).
+    /// Persist a consolidated final resolution summary for a team (shown in the `WebUI` Resolution tab).
+    #[allow(clippy::needless_pass_by_value)]
     pub fn set_resolution(&self, team_id: &str, resolution: String) -> Result<OperationOutput> {
         let mut team = self.store.load_team(team_id)?;
         let trimmed = resolution.trim();
@@ -1944,6 +2064,18 @@ impl TeamEngine {
         member_name: &str,
         exited_subagent_id: Option<&str>,
     ) -> Option<(String, EngineDirective)> {
+        self.build_stalled_member_recovery_opts(team_id, member_name, exited_subagent_id, false)
+            .map(|(tid, _aid, dir)| (tid, dir))
+    }
+
+    #[must_use]
+    pub fn build_stalled_member_recovery_opts(
+        &self,
+        team_id: &str,
+        member_name: &str,
+        exited_subagent_id: Option<&str>,
+        truncated: bool,
+    ) -> Option<(String, String, EngineDirective)> {
         let team = self.store.load_team(team_id).ok()?;
         if team.effective_phase() != TeamPhase::Running || team.is_halted() {
             return None;
@@ -1968,10 +2100,21 @@ impl TeamEngine {
         } else {
             open_task.subject.as_str()
         };
-        let message = format!(
-            "[Auto-Recovery] Your previous turn exited while task '{}' ({}) is still status='{}' assigned to you in team '{}'. Call `agent_teams_status(teamId=\"{}\")` to confirm your current `attemptId`, finish any remaining work for '{}', and report completion with `agent_teams_update_task`.",
-            open_task.id, subj, status_str, team.id, team.id, open_task.id
-        );
+        let attempt_id = open_task
+            .attempt_id
+            .clone()
+            .unwrap_or_else(|| "recovery".to_string());
+        let message = if truncated {
+            format!(
+                "[Auto-Recovery: Output Truncated] Your previous turn hit the token limit before closing task '{}' ({}) in team '{}'. If your toolPolicy allows writing, save any long report/code to a workspace file first; otherwise synthesize key findings. Call `agent_teams_update_task(teamId=\"{}\", taskId=\"{}\", status=\"completed\", attemptId=\"{}\", output=...)` IMMEDIATELY with a concise summary (<= 1200 chars, no huge code/log dumps).",
+                open_task.id, subj, team.id, team.id, open_task.id, attempt_id
+            )
+        } else {
+            format!(
+                "[Auto-Recovery] Your previous turn exited while task '{}' ({}) is still status='{}' assigned to you in team '{}'. Call `agent_teams_status(teamId=\"{}\")` to confirm your current `attemptId`, finish any remaining work for '{}', and report completion with `agent_teams_update_task`.",
+                open_task.id, subj, status_str, team.id, team.id, open_task.id
+            )
+        };
         let role = member
             .role
             .clone()
@@ -1989,13 +2132,27 @@ impl TeamEngine {
             tool_filter: member.tool_filter.clone(),
             subagent_id,
             task_id: Some(open_task.id.clone()),
-            attempt_id: open_task
-                .attempt_id
-                .clone()
-                .or_else(|| Some("recovery".to_string())),
+            attempt_id: Some(attempt_id.clone()),
             message,
         };
-        Some((open_task.id.clone(), directive))
+        Some((open_task.id.clone(), attempt_id, directive))
+    }
+
+    /// Escalate when an auto-recovery turn also exited without closing the active task:
+    /// release the task to Pending, record `spawn_error`, reset member to Idle, and wake captain.
+    pub fn fail_exhausted_recovery(
+        &self,
+        team_id: &str,
+        member_name: &str,
+        subagent_id: Option<&str>,
+        reason: &str,
+    ) -> Result<OperationOutput> {
+        self.bind_member_session(
+            team_id,
+            member_name,
+            subagent_id.unwrap_or(""),
+            Some(format!("auto-recovery exhausted: {reason}")),
+        )
     }
 }
 

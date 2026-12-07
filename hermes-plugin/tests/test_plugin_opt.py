@@ -414,6 +414,37 @@ class TestSubagentBridgeOptimization(unittest.TestCase):
         )
         self.assertNotIn("sub-1", bridge._pending_steers)
 
+    def test_watchdog_respects_active_tool_and_touch_activity(self) -> None:
+        fake_handle = types.SimpleNamespace(subagent_id="sub-busy")
+        fake_lifecycle = mock.MagicMock()
+        fake_lifecycle.status.return_value = types.SimpleNamespace(state="RUNNING")
+        ctx = types.SimpleNamespace(subagent_lifecycle=fake_lifecycle)
+        fake_client = mock.MagicMock(spec=TeamsDaemonClient)
+
+        bridge = SubagentBridge(ctx, fake_client)
+        bridge._handles["sub-busy"] = fake_handle
+        bridge._member_lookup["sub-busy"] = ("team-1", "qa", "/tmp/ws", None, "cap-1")
+        bridge._last_captain_agent = object()
+
+        # Simulate started 1500s ago (> default 1200s inactivity) while a long tool is in flight
+        now_m = time.monotonic()
+        bridge._handle_times["sub-busy"] = (now_m - 1500.0, now_m - 1500.0)
+        bridge._active_tool_calls["sub-busy"] = 1
+
+        bridge._reconcile_handles()
+        fake_lifecycle.cancel.assert_not_called()
+
+        # Once tool finishes and touch_activity bumps last_act_mono, still must not cancel
+        bridge.touch_activity("sub-busy", tool_delta=-1)
+        bridge._reconcile_handles()
+        fake_lifecycle.cancel.assert_not_called()
+
+    def test_auto_wake_triggers_on_escalation_and_deadlock(self) -> None:
+        self.assertTrue(SubagentBridge._should_auto_wake_webui("Team 'x' escalated to Captain"))
+        self.assertTrue(SubagentBridge._should_auto_wake_webui("Team 'x' (DAG deadlock)"))
+        self.assertTrue(SubagentBridge._should_auto_wake_webui("spawn error on dev"))
+        self.assertTrue(SubagentBridge._should_auto_wake_webui("Se alcanzó el límite de rondas"))
+
 
 if __name__ == "__main__":
     unittest.main()

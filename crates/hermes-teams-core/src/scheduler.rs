@@ -157,6 +157,10 @@ pub fn claim_task(
     Ok((claimed_task, directives))
 }
 
+use std::collections::HashSet;
+
+const MAX_DEP_OUTPUT_CHARS: usize = 2000;
+
 /// Automatically claim the next ready task for every idle, unstopped member with no open task.
 /// Unspawned members in a running team are spawned lazily carrying their first ready task.
 pub fn schedule_ready_tasks(team: &mut TeamState) -> ScheduleOutcome {
@@ -171,6 +175,7 @@ pub fn schedule_ready_tasks(team: &mut TeamState) -> ScheduleOutcome {
         .filter(|m| {
             m.status == MemberStatus::Idle
                 && !m.stopping.unwrap_or(false)
+                && m.spawn_error.is_none()
                 && active_task_of(team, &m.name).is_none()
         })
         .map(|m| m.name.clone())
@@ -204,8 +209,18 @@ pub fn schedule_ready_tasks(team: &mut TeamState) -> ScheduleOutcome {
 }
 
 /// Cold-start recovery: find stranded open (`claimed`/`in_progress`) tasks after a daemon restart,
-/// issue fresh attempts, and emit wake directives so they resume cleanly.
+/// issue fresh attempts, and emit spawn/wake directives so they resume cleanly.
 pub fn recover_stranded_tasks(team: &mut TeamState) -> Vec<EngineDirective> {
+    recover_stranded_tasks_filtered(team, &HashSet::new(), &HashSet::new())
+}
+
+/// Cold-start recovery with live-handle / queued-task filters so already-running or queued tasks
+/// are never duplicated.
+pub fn recover_stranded_tasks_filtered<S1: std::hash::BuildHasher, S2: std::hash::BuildHasher>(
+    team: &mut TeamState,
+    skip_subagents: &HashSet<String, S1>,
+    skip_tasks: &HashSet<String, S2>,
+) -> Vec<EngineDirective> {
     let mut directives = Vec::new();
     if team.is_staged() || team.is_halted() {
         return directives;
@@ -220,49 +235,107 @@ pub fn recover_stranded_tasks(team: &mut TeamState) -> Vec<EngineDirective> {
 
     let now = now_ms();
     for tid in open_ids {
+        if skip_tasks.contains(&tid) {
+            continue;
+        }
         let assignee = team
             .find_task(&tid)
             .and_then(|t| t.assignee.clone())
             .unwrap_or_default();
-        if assignee.is_empty() || assignee == "captain" {
+        if assignee == "captain" {
             continue;
         }
-        let member_info = team
-            .find_member(&assignee)
-            .filter(|m| m.status != MemberStatus::Removed && !m.id.is_empty())
-            .cloned();
+        let member_info = if assignee.is_empty() {
+            None
+        } else {
+            team.find_member(&assignee)
+                .filter(|m| m.status != MemberStatus::Removed)
+                .cloned()
+        };
         let Some(member) = member_info else {
+            if let Some(task) = team.find_task_mut(&tid) {
+                task.status = TaskStatus::Pending;
+                task.active_since = None;
+                task.attempt_id = None;
+                task.assignee = None;
+                task.updated_at = now;
+            }
             continue;
         };
+
+        if !member.id.is_empty() && skip_subagents.contains(&member.id) {
+            continue;
+        }
 
         let next_attempt = team.find_task(&tid).and_then(|t| t.attempt).unwrap_or(0) + 1;
         let new_attempt_id = gen_token("att-rec", u64::from(next_attempt));
 
         let team_id = team.id.clone();
         let captain_session_id = team.captain_session_id.clone();
+        if let Some(m) = team.find_member_mut(&assignee) {
+            m.status = MemberStatus::Working;
+            m.spawn_error = None;
+        }
         if let Some(task) = team.find_task_mut(&tid) {
             task.attempt = Some(next_attempt);
             task.attempt_id = Some(new_attempt_id.clone());
+            // Reset active_since without adding downtime to work_duration_ms.
+            task.active_since = Some(now);
             task.updated_at = now;
             let snapshot = task.clone();
             let prompt = build_task_dispatch_prompt(team, &snapshot, &new_attempt_id);
-            directives.push(EngineDirective::WakeMember {
-                team_id,
-                captain_session_id,
-                member_name: assignee,
-                role: member.role.unwrap_or_else(|| "teammate".to_string()),
-                provider: member.provider,
-                model: member.model,
-                reasoning_effort: member.reasoning_effort,
-                execution_prompt: member.execution_prompt,
-                tool_filter: member.tool_filter,
-                subagent_id: member.id,
-                task_id: Some(tid),
-                attempt_id: Some(new_attempt_id),
-                message: format!("[Cold recovery retry]\n{prompt}"),
-            });
+            let recovery_prompt = format!("[Cold recovery retry]\n{prompt}");
+            if member.id.is_empty() {
+                directives.push(EngineDirective::SpawnMember {
+                    team_id,
+                    captain_session_id,
+                    member_name: assignee,
+                    role: member.role.unwrap_or_else(|| "teammate".to_string()),
+                    provider: member.provider,
+                    model: member.model,
+                    reasoning_effort: member.reasoning_effort,
+                    execution_prompt: member.execution_prompt,
+                    tool_filter: member.tool_filter,
+                    initial_prompt: recovery_prompt,
+                    task_id: Some(tid),
+                    attempt_id: Some(new_attempt_id),
+                });
+            } else {
+                directives.push(EngineDirective::WakeMember {
+                    team_id,
+                    captain_session_id,
+                    member_name: assignee,
+                    role: member.role.unwrap_or_else(|| "teammate".to_string()),
+                    provider: member.provider,
+                    model: member.model,
+                    reasoning_effort: member.reasoning_effort,
+                    execution_prompt: member.execution_prompt,
+                    tool_filter: member.tool_filter,
+                    subagent_id: member.id,
+                    task_id: Some(tid),
+                    attempt_id: Some(new_attempt_id),
+                    message: recovery_prompt,
+                });
+            }
         }
     }
+
+    // Reset any Working member that no longer has an active task.
+    let active_assignees: HashSet<String> = team
+        .tasks
+        .iter()
+        .filter(|t| t.status.is_active())
+        .filter_map(|t| t.assignee.clone())
+        .collect();
+    for m in &mut team.members {
+        if m.status == MemberStatus::Working && !active_assignees.contains(&m.name) {
+            m.status = MemberStatus::Idle;
+        }
+    }
+
+    // Dispatch any ready Pending tasks whose in-memory directives were lost.
+    let sched = schedule_ready_tasks(team);
+    directives.extend(sched.directives);
 
     directives
 }
@@ -296,12 +369,20 @@ pub fn build_task_dispatch_prompt(team: &TeamState, task: &TeamTask, attempt_id:
         lines.push(format!("Verify Commands:\n- {}", ver.join("\n- ")));
     }
 
-    // Pass outputs from completed upstream dependencies.
+    // Pass outputs from completed upstream dependencies (UTF-8 safe truncation).
     let mut dep_blocks = Vec::new();
     for dep_id in &task.dependencies {
         if let Some(dep) = team.find_task(dep_id) {
             if let Some(out) = &dep.output {
-                dep_blocks.push(format!("- {} ({}): {}", dep.id, dep.subject, out));
+                let truncated: String = if out.chars().count() > MAX_DEP_OUTPUT_CHARS {
+                    let prefix: String = out.chars().take(MAX_DEP_OUTPUT_CHARS).collect();
+                    format!(
+                        "{prefix}\n...[truncated — inspect workspace files or agent_teams_status for full output]"
+                    )
+                } else {
+                    out.clone()
+                };
+                dep_blocks.push(format!("- {} ({}): {}", dep.id, dep.subject, truncated));
             }
         }
     }

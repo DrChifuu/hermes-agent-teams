@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import contextlib
+import inspect
 import json
 import logging
 import os
 import queue
 import threading
 import time
+import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 from .client import StreamConnectionError, StreamUnsupportedError, TeamsDaemonClient
@@ -140,22 +143,76 @@ def _summarize_tool_args(tool_name: str, args: Any) -> str:
 
 
 def _build_fallback_parent_agent(captain_session_id: str, workspace: str) -> Any | None:
-    """Best-effort fallback parent AIAgent when WebUI Approve & Run runs after a server restart."""
+    """Build a headless fallback parent AIAgent when no active Captain session is in memory.
+
+    Guarantees subagent spawning never fails with 'No active Hermes parent session is available'
+    after a WebUI idle eviction, page reload, or server restart.
+    """
+    sid = captain_session_id or "hermes-agent-teams-captain"
+    db_provider: str | None = None
+    db_model: str | None = None
+    try:
+        from . import _lookup_session_model_from_db
+
+        db_provider, db_model = _lookup_session_model_from_db(sid)
+    except Exception:  # noqa: BLE001
+        pass
+    if db_model and db_model.startswith("@") and ":" in db_model:
+        db_model = db_model.split(":", 1)[1]
     try:
         from run_agent import AIAgent
 
-        agent = AIAgent(
-            session_id=captain_session_id or "hermes-agent-teams-captain",
-            quiet_mode=True,
-            enabled_toolsets=list(_FALLBACK_PARENT_TOOLSETS),
-        )
+        kwargs: dict[str, Any] = {
+            "session_id": sid,
+            "quiet_mode": True,
+            "enabled_toolsets": list(_FALLBACK_PARENT_TOOLSETS),
+        }
+        try:
+            sig = inspect.signature(AIAgent.__init__)
+            if db_model and "model" in sig.parameters:
+                kwargs["model"] = db_model
+            if db_provider and "provider" in sig.parameters:
+                kwargs["provider"] = db_provider
+        except Exception:  # noqa: BLE001
+            pass
+        agent = AIAgent(**kwargs)
+        if db_model and not getattr(agent, "model", None):
+            setattr(agent, "model", db_model)
+        if db_provider and not getattr(agent, "provider", None):
+            setattr(agent, "provider", db_provider)
         _ensure_parent_has_agent_teams(agent)
         if workspace:
             setattr(agent, "_working_directory", workspace)
         return agent
     except Exception as exc:  # noqa: BLE001
-        _log.debug("Fallback AIAgent creation unavailable: %s", exc)
+        _log.warning("Fallback AIAgent(default) failed (%s); trying minimal config", exc)
+
+    try:
+        from types import SimpleNamespace
+
+        stub = SimpleNamespace(
+            session_id=sid,
+            _delegate_depth=0,
+            enabled_toolsets=list(_FALLBACK_PARENT_TOOLSETS),
+            valid_tool_names=None,
+            _working_directory=workspace or os.getcwd(),
+            reasoning_config=None,
+            quiet_mode=True,
+            model=db_model,
+            provider=db_provider,
+            api_provider=db_provider,
+            api_key=None,
+            base_url=None,
+        )
+        _ensure_parent_has_agent_teams(stub)
+        return stub
+    except Exception as exc:  # noqa: BLE001
+        _log.warning("Fallback parent stub creation failed: %s", exc)
         return None
+
+
+_BOOT_SYNC_LOCK = threading.Lock()
+_PROCESS_BOOT_SYNCED = False
 
 
 class SubagentBridge:
@@ -183,6 +240,29 @@ class SubagentBridge:
         self._stream_unsupported: bool = False
         self._activity_queue: queue.Queue[dict[str, Any]] = queue.Queue(maxsize=256)
         self._activity_worker: threading.Thread | None = None
+        # Watchdog & lifecycle hygiene
+        self._handle_times: dict[str, tuple[float, float]] = {}  # sid -> (started_mono, last_activity_mono)
+        self._active_tool_calls: dict[str, int] = {}  # sid -> count of in-flight tool executions
+        self._status_errors: dict[str, int] = {}
+        self._boot_synced: bool = False
+        self._poller_active: bool = False
+        self._executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="hat-directive")
+
+    def touch_activity(self, subagent_id: str, *, tool_delta: int = 0) -> None:
+        """Record live subagent activity so the inactivity watchdog never kills busy workers."""
+        sid = (subagent_id or "").strip()
+        if not sid:
+            return
+        now_mono = time.monotonic()
+        with self._lock:
+            started, _last = self._handle_times.get(sid, (now_mono, now_mono))
+            self._handle_times[sid] = (started, now_mono)
+            if tool_delta:
+                cur = self._active_tool_calls.get(sid, 0) + tool_delta
+                if cur <= 0:
+                    self._active_tool_calls.pop(sid, None)
+                else:
+                    self._active_tool_calls[sid] = cur
 
     def register_child_session(self, child_session_id: str, child_subagent_id: str) -> None:
         csid = (child_session_id or "").strip()
@@ -194,6 +274,7 @@ class SubagentBridge:
             if len(self._session_to_subagent) > 256:
                 oldest = next(iter(self._session_to_subagent))
                 self._session_to_subagent.pop(oldest, None)
+        self.touch_activity(sub_id)
 
     def lookup_member_by_ids(
         self, *, subagent_id: str = "", session_id: str = "", task_id: str = ""
@@ -280,6 +361,7 @@ class SubagentBridge:
         if info is None:
             return None
         team_id, member_name, workspace, subagent_id, tool_filter = info
+        self.touch_activity(subagent_id, tool_delta=1)
         arg_preview = _summarize_tool_args(tool_name, args)
 
         # Enforce owner-declared tool policy (e.g. readonly reviewer/architect cannot write_file/patch),
@@ -335,6 +417,7 @@ class SubagentBridge:
         if info is None:
             return
         team_id, member_name, workspace, subagent_id, _tfilter = info
+        self.touch_activity(subagent_id, tool_delta=-1)
         arg_preview = _summarize_tool_args(tool_name, args)
         st = (status or "ok").lower()
         is_err = st in {"error", "failed", "cancelled"} or bool(error_message)
@@ -377,13 +460,12 @@ class SubagentBridge:
             return self._last_captain_agent
 
     def _get_parent_agent(self, captain_session_id: str, workspace: str) -> Any:
-        # Prefer the stored root Captain agent (depth == 0), never a delegated leaf child!
+        # 1) Exact stored root Captain agent for this session (depth == 0).
         with self._lock:
             if captain_session_id and captain_session_id in self._captain_agents:
                 return self._captain_agents[captain_session_id]
-            if self._last_captain_agent is not None:
-                return self._last_captain_agent
 
+        # 2) Currently active root parent from Hermes context.
         try:
             from agent.subagent_lifecycle import get_active_subagent_parent
 
@@ -394,10 +476,17 @@ class SubagentBridge:
         except Exception:  # noqa: BLE001
             pass
 
+        # 3) Fresh headless fallback parent (survives WebUI idle eviction / restarts).
         fallback = _build_fallback_parent_agent(captain_session_id, workspace)
         if fallback is not None:
             self.remember_captain_agent(captain_session_id, fallback)
-        return fallback
+            return fallback
+
+        # 4) Last remembered captain agent as final fallback.
+        with self._lock:
+            if self._last_captain_agent is not None:
+                return self._last_captain_agent
+        return None
 
     def resolve_member_context(self, subagent_id: str, fallback_workspace: str = "") -> tuple[str | None, str | None]:
         """Resolve `(member_name, workspace)` from a child's `_subagent_id`."""
@@ -410,7 +499,11 @@ class SubagentBridge:
                 return (entry[1], entry[2] or fallback_workspace or None)
         # Fallback: query live teams from hermes-teamsd (survives process restarts).
         try:
-            qs = f"?workspace={fallback_workspace}" if fallback_workspace else ""
+            qs = (
+                f"?workspace={urllib.parse.quote(fallback_workspace, safe='')}&include_archived=0"
+                if fallback_workspace
+                else "?include_archived=0"
+            )
             state = self.client._request("GET", f"/api/v1/state{qs}")
             for team in state.get("teams") or []:
                 for member in team.get("members") or []:
@@ -432,6 +525,7 @@ class SubagentBridge:
 
     def start_poller(self) -> None:
         self._stop_event.clear()
+        self._poller_active = True
         if self._poller is None or not self._poller.is_alive():
             self._poller = threading.Thread(
                 target=self._poll_loop,
@@ -449,18 +543,83 @@ class SubagentBridge:
 
     def stop(self) -> None:
         self._stop_event.set()
+        self._poller_active = False
+        try:
+            self._executor.shutdown(wait=False, cancel_futures=True)
+        except Exception:  # noqa: BLE001
+            pass
+
+    @staticmethod
+    def _detect_length_truncation(st: Any, res: Any) -> bool:
+        for obj in (res, st, getattr(res, "usage_metadata", None)):
+            if obj is None:
+                continue
+            for key in ("finish_reason", "stop_reason"):
+                val = obj.get(key) if isinstance(obj, dict) else getattr(obj, key, None)
+                if str(val or "").strip().lower() in {"length", "max_tokens", "model_length"}:
+                    return True
+        err_msg = str(getattr(res, "error_message", None) or "").lower()
+        return any(tok in err_msg for tok in ("max_tokens", "finish_reason='length'", "output truncated", "token limit"))
+
+    def _bind_member_with_retry(
+        self,
+        *,
+        workspace: str,
+        team_id: str,
+        member_name: str,
+        subagent_id: str,
+        spawn_error: str | None = None,
+    ) -> dict[str, Any]:
+        last_res: dict[str, Any] = {"ok": False}
+        for attempt in range(3):
+            res = self.client.bind_member(
+                workspace=workspace,
+                team_id=team_id,
+                member_name=member_name,
+                subagent_id=subagent_id,
+                spawn_error=spawn_error,
+            )
+            last_res = res if isinstance(res, dict) else {"ok": True}
+            if last_res.get("ok", True):
+                if not self._poller_active:
+                    dirs = last_res.get("directives")
+                    if isinstance(dirs, list) and dirs:
+                        self.execute_directives(dirs, workspace=workspace)
+                return last_res
+            if attempt < 2:
+                time.sleep(0.25 * (attempt + 1))
+        return last_res
+
+    def _cleanup_handle(self, sid: str) -> None:
+        with self._lock:
+            self._handles.pop(sid, None)
+            self._handle_times.pop(sid, None)
+            self._active_tool_calls.pop(sid, None)
+            self._status_errors.pop(sid, None)
+            self._pending_steers.pop(sid, None)
+            if len(self._member_lookup) > 256:
+                for old_key in list(self._member_lookup.keys())[:-256]:
+                    self._member_lookup.pop(old_key, None)
+            if len(self._terminal_reported) > 512:
+                self._terminal_reported = set(list(self._terminal_reported)[-256:])
 
     def _dispatch_stream_item(self, item: dict[str, Any]) -> None:
+        item_id = item.get("id")
+        if item_id is not None:
+            try:
+                self.client.ack_directives([int(item_id)])
+            except Exception:  # noqa: BLE001
+                pass
         ws = str(item.get("workspace") or "")
         directive = item.get("directive")
         if isinstance(directive, dict):
-            self.execute_directives([directive], workspace=ws)
+            self._executor.submit(self.execute_directives, [directive], workspace=ws)
             return
         directives = item.get("directives")
         if isinstance(directives, list):
             valid = [d for d in directives if isinstance(d, dict)]
             if valid:
-                self.execute_directives(valid, workspace=ws)
+                self._executor.submit(self.execute_directives, valid, workspace=ws)
             return
         if isinstance(item.get("kind"), str):
             self.execute_directives([item], workspace=ws)
@@ -475,6 +634,37 @@ class SubagentBridge:
         backoff = 0.5
         max_backoff = 5.0
         while not self._stop_event.is_set():
+            if not self._boot_synced:
+                self._boot_synced = True
+                global _PROCESS_BOOT_SYNCED
+                should_sync = False
+                with _BOOT_SYNC_LOCK:
+                    if not _PROCESS_BOOT_SYNCED:
+                        _PROCESS_BOOT_SYNCED = True
+                        should_sync = True
+                if should_sync:
+                    try:
+                        with self._lock:
+                            live_ids_set = {
+                                sid for sid in self._handles if sid not in self._terminal_reported
+                            }
+                        lifecycle = getattr(self.ctx, "subagent_lifecycle", None)
+                        list_fn = getattr(lifecycle, "list", None) if lifecycle is not None else None
+                        if callable(list_fn):
+                            try:
+                                for item in list_fn() or []:
+                                    sid_val = str(
+                                        getattr(item, "subagent_id", None)
+                                        or (item.get("subagent_id") if isinstance(item, dict) else "")
+                                        or ""
+                                    ).strip()
+                                    if sid_val:
+                                        live_ids_set.add(sid_val)
+                            except Exception:  # noqa: BLE001
+                                pass
+                        self.client.recover_teams(active_subagent_ids=sorted(live_ids_set))
+                    except Exception as exc:  # noqa: BLE001
+                        _log.debug("hermes-agent-teams boot recovery sync error: %s", exc)
             if self._stream_unsupported:
                 try:
                     self._poll_once()
@@ -534,6 +724,45 @@ class SubagentBridge:
                 with _maybe_bind_parent(parent):
                     st = lifecycle.status(handle)
                 state_name = str(getattr(st.state, "value", st.state) or "").upper()
+                with self._lock:
+                    self._status_errors.pop(sid, None)
+                    now_mono = time.monotonic()
+                    started_mono, last_act_mono = self._handle_times.setdefault(sid, (now_mono, now_mono))
+                if state_name in {"RUNNING", "PENDING", "STARTING"}:
+                    inactivity_limit = int(os.environ.get("HERMES_TEAMS_INACTIVITY_TIMEOUT_SECS", "1200"))
+                    max_turn_limit = int(os.environ.get("HERMES_TEAMS_MAX_TURN_SECS", "3600"))
+                    with self._lock:
+                        in_flight_tools = self._active_tool_calls.get(sid, 0)
+                    # Do not trigger inactivity timeout while a legitimate long-running tool call
+                    # (e.g. Gradle build, Cargo release, emulator/SSH) is actively executing; still
+                    # enforce max_turn_limit as a hard ceiling.
+                    inactive_exceeded = in_flight_tools <= 0 and (now_mono - last_act_mono) > inactivity_limit
+                    turn_exceeded = (now_mono - started_mono) > max_turn_limit
+                    if inactive_exceeded or turn_exceeded:
+                        _log.warning(
+                            "Watchdog timeout for subagent %s (member=%s, idle=%.0fs, total=%.0fs, tools=%d)",
+                            sid,
+                            member_name,
+                            now_mono - last_act_mono,
+                            now_mono - started_mono,
+                            in_flight_tools,
+                        )
+                        try:
+                            with _maybe_bind_parent(parent):
+                                lifecycle.cancel(handle)
+                        except Exception:  # noqa: BLE001
+                            pass
+                        with self._lock:
+                            self._terminal_reported.add(sid)
+                        self._bind_member_with_retry(
+                            workspace=workspace,
+                            team_id=team_id,
+                            member_name=member_name,
+                            subagent_id=sid,
+                            spawn_error="Watchdog timeout: subagent unresponsive",
+                        )
+                        self._cleanup_handle(sid)
+                    continue
                 if state_name in {"SUCCEEDED", "FAILED", "CANCELLED", "INTERRUPTED"}:
                     with _maybe_bind_parent(parent):
                         res = lifecycle.result(handle)
@@ -544,26 +773,39 @@ class SubagentBridge:
                     api_calls = (getattr(res, "usage_metadata", None) or {}).get("api_calls")
                     dur_s = (getattr(res, "tool_execution_summary", None) or {}).get("duration_seconds")
                     dur_ms = int(float(dur_s) * 1000) if dur_s else None
+                    truncated = self._detect_length_truncation(st, res)
 
                     if state_name == "SUCCEEDED":
                         kind = "completed"
                         r_state = "succeeded"
-                        msg = f"Turno finalizado ({api_calls or '?'} llamadas API)"
+                        msg = (
+                            f"Turno truncado por límite de tokens ({api_calls or '?'} llamadas API)"
+                            if truncated
+                            else f"Turno finalizado ({api_calls or '?'} llamadas API)"
+                        )
                     elif state_name == "FAILED":
                         kind = "failed"
-                        r_state = "failed"
+                        r_state = "succeeded" if truncated else "failed"
                         msg = f"Subagente falló: {err_msg or 'error desconocido'}"
-                        self.client.bind_member(
-                            workspace=workspace,
-                            team_id=team_id,
-                            member_name=member_name,
-                            subagent_id=sid,
-                            spawn_error=err_msg or "Subagent execution failed",
-                        )
+                        if not truncated:
+                            self._bind_member_with_retry(
+                                workspace=workspace,
+                                team_id=team_id,
+                                member_name=member_name,
+                                subagent_id=sid,
+                                spawn_error=err_msg or "Subagent execution failed",
+                            )
                     else:
                         kind = "cancelled"
                         r_state = state_name.lower()
                         msg = f"Subagente {state_name.lower()}"
+                        self._bind_member_with_retry(
+                            workspace=workspace,
+                            team_id=team_id,
+                            member_name=member_name,
+                            subagent_id=sid,
+                            spawn_error=f"Subagent {state_name.lower()}",
+                        )
 
                     report_res = self.client.report_activity(
                         team_id=team_id,
@@ -577,10 +819,19 @@ class SubagentBridge:
                         duration_ms=dur_ms,
                         runtime_state=r_state,
                         error=err_msg[:350] if err_msg else None,
+                        truncated=truncated,
                     )
                     with self._lock:
                         pending_steer = self._pending_steers.pop(sid, None)
                     auto_recovered = isinstance(report_res, dict) and bool(report_res.get("autoRecovered"))
+                    if state_name == "FAILED" and truncated and not auto_recovered:
+                        self._bind_member_with_retry(
+                            workspace=workspace,
+                            team_id=team_id,
+                            member_name=member_name,
+                            subagent_id=sid,
+                            spawn_error=err_msg or "Subagent output truncated",
+                        )
                     if state_name == "SUCCEEDED" and pending_steer is not None and not auto_recovered:
                         steer_d, steer_ws = pending_steer
                         goal_msg = str(steer_d.get("message") or "").strip()
@@ -600,15 +851,30 @@ class SubagentBridge:
                                 workspace=ws,
                             )
                             if new_sid or err:
-                                self.client.bind_member(
+                                self._bind_member_with_retry(
                                     workspace=ws,
                                     team_id=team_id,
                                     member_name=member_name,
                                     subagent_id=new_sid,
                                     spawn_error=err,
                                 )
+                    self._cleanup_handle(sid)
             except Exception as exc:  # noqa: BLE001
                 _log.debug("Reconcile check failed for %s: %s", sid, exc)
+                with self._lock:
+                    err_cnt = self._status_errors.get(sid, 0) + 1
+                    self._status_errors[sid] = err_cnt
+                if err_cnt >= 3:
+                    with self._lock:
+                        self._terminal_reported.add(sid)
+                    self._bind_member_with_retry(
+                        workspace=workspace,
+                        team_id=team_id,
+                        member_name=member_name,
+                        subagent_id=sid,
+                        spawn_error=f"Watchdog: status failed 3x ({exc})",
+                    )
+                    self._cleanup_handle(sid)
 
     def execute_directives(self, directives: list[dict[str, Any]], *, workspace: str) -> None:
         for directive in directives:
@@ -697,8 +963,24 @@ class SubagentBridge:
                 if clean_provider:
                     req["provider"] = clean_provider
 
-                with self._launch_lock, _maybe_bind_parent(parent), _override_parent_reasoning(parent, clean_effort):
-                    handle = lifecycle.launch(req)
+                try:
+                    with self._launch_lock, _maybe_bind_parent(parent), _override_parent_reasoning(parent, clean_effort):
+                        handle = lifecycle.launch(req)
+                except Exception as first_exc:  # noqa: BLE001
+                    if "no active hermes parent session" in str(first_exc).lower():
+                        _log.warning(
+                            "Parent session missing for %s/%s; rebuilding fallback parent and retrying launch",
+                            team_id,
+                            member_name,
+                        )
+                        parent = _build_fallback_parent_agent(captain_session_id, workspace)
+                        if parent is not None:
+                            self.remember_captain_agent(captain_session_id, parent)
+                            _ensure_parent_has_agent_teams(parent)
+                        with self._launch_lock, _maybe_bind_parent(parent), _override_parent_reasoning(parent, clean_effort):
+                            handle = lifecycle.launch(req)
+                    else:
+                        raise
 
                 subagent_id = str(getattr(handle, "subagent_id", "") or "")
                 if subagent_id:
@@ -864,12 +1146,17 @@ class SubagentBridge:
 
     @staticmethod
     def _should_auto_wake_webui(message: str) -> bool:
-        """Only auto-start a WebUI Captain turn for terminal/milestone events (avoid intermediate mail spam)."""
+        """Auto-start a WebUI Captain turn for terminal, escalation, deadlock, or failure milestones."""
         low = message.lower()
         return (
             "have finished" in low
             or "revise staged team plan" in low
             or "escalat" in low
+            or "deadlock" in low
+            or "spawn error" in low
+            or "auto-recovery exhausted" in low
+            or "límite de rondas" in low
+            or "limite de rondas" in low
         )
 
     def _wake_captain_via_webui(self, captain_sid: str, message: str, workspace: str = "") -> bool:
@@ -897,7 +1184,7 @@ class SubagentBridge:
                     _log.info("Auto-woke Captain session %s via WebUI /api/chat/start", captain_sid)
                     return True
         except Exception as exc:  # noqa: BLE001
-            _log.debug("WebUI Captain auto-wake failed for %s: %s", captain_sid, exc)
+            _log.warning("WebUI Captain auto-wake failed for %s: %s", captain_sid, exc)
         return False
 
     def _handle_wake_captain(self, d: dict[str, Any], *, workspace: str = "") -> None:

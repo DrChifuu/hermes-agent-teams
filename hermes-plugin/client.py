@@ -281,6 +281,11 @@ class TeamsDaemonClient:
                 conn.close()
             except Exception:  # noqa: BLE001
                 pass
+            if watcher is not None:
+                try:
+                    watcher.join(timeout=0.5)
+                except Exception:  # noqa: BLE001
+                    pass
 
     def health(self) -> dict[str, Any]:
         return self._request("GET", "/health")
@@ -324,6 +329,28 @@ class TeamsDaemonClient:
         items = res.get("directives")
         return items if isinstance(items, list) else []
 
+    def ack_directives(self, ids: list[int]) -> dict[str, Any]:
+        clean = [int(i) for i in ids if i is not None]
+        if not clean:
+            return {"ok": True, "acked": 0}
+        return self._request("POST", "/api/v1/directives/ack", {"ids": clean})
+
+    def recover_teams(
+        self,
+        *,
+        workspace: str | None = None,
+        team_id: str | None = None,
+        active_subagent_ids: list[str] | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {}
+        if workspace:
+            payload["workspace"] = workspace
+        if team_id:
+            payload["teamId"] = team_id
+        if active_subagent_ids is not None:
+            payload["activeSubagentIds"] = list(active_subagent_ids)
+        return self._request("POST", "/api/v1/recover", payload)
+
     def report_activity(
         self,
         *,
@@ -339,6 +366,7 @@ class TeamsDaemonClient:
         duration_ms: int | None = None,
         runtime_state: str | None = None,
         error: str | None = None,
+        truncated: bool = False,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "teamId": team_id,
@@ -362,4 +390,6 @@ class TeamsDaemonClient:
             payload["runtimeState"] = runtime_state
         if error:
             payload["error"] = error[:400]
+        if truncated:
+            payload["truncated"] = True
         return self._request("POST", "/api/v1/activity", payload)

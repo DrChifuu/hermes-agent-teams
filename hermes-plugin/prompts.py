@@ -36,6 +36,9 @@ MEMBER_INSTRUCTIONS = (
     "`calls=[{\"name\": \"agent_teams_update_task\", \"arguments\": {\"teamId\": \"...\", \"taskId\": \"...\", \"attemptId\": \"...\", \"status\": \"completed\", \"output\": \"...\"}}]`. "
     "If any required `agent_teams_*` tool is genuinely unavailable, stop immediately and report the exact error instead of burning turns. "
     "Do not call captain-only tools, and strictly obey your tool policy (e.g. readonly reviewers must never write or patch files). "
+    "OUTPUT BUDGET: Always call `agent_teams_update_task` BEFORE writing any long final message so you never get cut off by token limits. "
+    "Keep `agent_teams_update_task.output` concise (<= 1500 chars) and keep individual tool-call arguments compact (split large file writes into smaller patches/chunks so models never hit `finish_reason='length'` mid-tool-call). "
+    "If your deliverable is a long report/audit and your `toolPolicy` allows writing, save the full document to a file inside `inScope`/workspace and put the executive summary + file path in `output`; if `readonly`, synthesize key findings with `file:line` without pasting huge code blocks. "
     "When your task finishes, record the result with `agent_teams_update_task` and notify `captain` or downstream teammates via `agent_teams_send_message`."
 )
 
