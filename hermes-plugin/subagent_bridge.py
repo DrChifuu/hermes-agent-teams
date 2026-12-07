@@ -72,7 +72,7 @@ def _stamp_agent_profile_home(agent: Any, home: str | None = None) -> str | None
 
 def _multiplex_active() -> bool:
     try:
-        from agent.runtime_scope import is_multiplex_active
+        from agent.secret_scope import is_multiplex_active
 
         return bool(is_multiplex_active())
     except Exception:  # noqa: BLE001
@@ -80,21 +80,19 @@ def _multiplex_active() -> bool:
 
 
 def _served_profile_homes() -> list[str]:
-    homes: list[str] = []
     try:
-        from api.profiles import list_profile_homes  # type: ignore[import-not-found]
+        from hermes_cli.profiles import profiles_to_serve  # type: ignore[import-not-found]
 
-        for h in list_profile_homes() or []:
-            s = str(h).strip()
+        homes: list[str] = []
+        for _name, home in profiles_to_serve(True) or []:
+            s = str(home).strip()
             if s and s not in homes:
                 homes.append(s)
+        return homes
     except Exception:  # noqa: BLE001
         pass
-    if not homes:
-        cur = _active_profile_home()
-        if cur:
-            homes.append(cur)
-    return homes
+    cur = _active_profile_home()
+    return [cur] if cur else []
 
 
 def _session_owner_home(session_id: str) -> str | None:
@@ -103,7 +101,8 @@ def _session_owner_home(session_id: str) -> str | None:
         return None
     matches: list[str] = []
     for home in _served_profile_homes():
-        root = Path(home)
+        home_str = str(home)
+        root = Path(home_str)
         found = False
         db_path = root / "state.db"
         if db_path.is_file():
@@ -124,23 +123,26 @@ def _session_owner_home(session_id: str) -> str | None:
             if sess_json.is_file():
                 found = True
         if found:
-            matches.append(home)
+            matches.append(home_str)
     # Fail-closed if 0 or >1 profiles claim this session.
     return matches[0] if len(matches) == 1 else None
 
 
 @contextlib.contextmanager
 def _captain_profile_scope(home: str | None):
+    bind_fn = None
     if home and _multiplex_active():
         try:
             from agent.runtime_scope import bind_profile_scope
 
-            with bind_profile_scope(home):
-                yield
-            return
+            bind_fn = bind_profile_scope
         except Exception as exc:  # noqa: BLE001
-            _log.warning("bind_profile_scope(%s) failed: %s", home, exc)
-    yield
+            _log.warning("bind_profile_scope import failed: %s", exc)
+    if bind_fn is not None and home:
+        with bind_fn(home):
+            yield
+    else:
+        yield
 
 
 @contextlib.contextmanager

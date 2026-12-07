@@ -120,22 +120,35 @@ class TestHostIsolationAndScope(unittest.TestCase):
             self.assertEqual(sid, "")
             self.assertIn("fail-closed", err or "")
 
-        # When profile home is remembered, _captain_profile_scope binds it via runtime_scope.
-        bound_homes: list[str] = []
+        # When profile home is remembered, _captain_profile_scope binds it via agent.runtime_scope
+        # and checks agent.secret_scope.is_multiplex_active.
+        bound_events: list[tuple[str, str]] = []
 
         @contextlib.contextmanager
         def _fake_bind(home: str):
-            bound_homes.append(home)
-            yield
+            bound_events.append(("enter", home))
+            try:
+                yield
+            finally:
+                bound_events.append(("exit", home))
 
+        fake_ss = types.ModuleType("agent.secret_scope")
+        fake_ss.is_multiplex_active = lambda: True  # type: ignore[attr-defined]
         fake_rs = types.ModuleType("agent.runtime_scope")
-        fake_rs.is_multiplex_active = lambda: True  # type: ignore[attr-defined]
         fake_rs.bind_profile_scope = _fake_bind  # type: ignore[attr-defined]
         fake_agent_pkg = types.ModuleType("agent")
+        fake_agent_pkg.secret_scope = fake_ss  # type: ignore[attr-defined]
         fake_agent_pkg.runtime_scope = fake_rs  # type: ignore[attr-defined]
 
         with (
-            patch.dict(sys.modules, {"agent": fake_agent_pkg, "agent.runtime_scope": fake_rs}),
+            patch.dict(
+                sys.modules,
+                {
+                    "agent": fake_agent_pkg,
+                    "agent.secret_scope": fake_ss,
+                    "agent.runtime_scope": fake_rs,
+                },
+            ),
             patch.object(self.sb, "_active_profile_home", return_value="/tmp/profile-a"),
             patch.object(bridge, "_launch_member_turn_scoped", return_value=("sub-1", None)),
         ):
@@ -154,7 +167,14 @@ class TestHostIsolationAndScope(unittest.TestCase):
                 workspace="/tmp/ws",
             )
             self.assertEqual((sid, err), ("sub-1", None))
-            self.assertEqual(bound_homes, ["/tmp/profile-a"])
+            self.assertEqual(bound_events, [("enter", "/tmp/profile-a"), ("exit", "/tmp/profile-a")])
+
+            # Exception inside _captain_profile_scope must propagate cleanly without double-yield.
+            bound_events.clear()
+            with self.assertRaisesRegex(RuntimeError, "boom-inside-scope"):
+                with self.sb._captain_profile_scope("/tmp/profile-a"):
+                    raise RuntimeError("boom-inside-scope")
+            self.assertEqual(bound_events, [("enter", "/tmp/profile-a"), ("exit", "/tmp/profile-a")])
 
 
 if __name__ == "__main__":

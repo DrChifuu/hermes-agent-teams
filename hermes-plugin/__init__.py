@@ -56,7 +56,12 @@ def _lookup_session_model_from_db(session_id: str) -> tuple[str | None, str | No
     try:
         import sqlite3
 
-        hermes_home = os.environ.get("HERMES_HOME") or os.path.expanduser("~/.hermes")
+        try:
+            from hermes_constants import get_hermes_home
+
+            hermes_home = str(get_hermes_home())
+        except Exception:  # noqa: BLE001
+            hermes_home = os.environ.get("HERMES_HOME") or os.path.expanduser("~/.hermes")
         db_path = Path(hermes_home) / "state.db"
         if not db_path.is_file():
             return (None, None)
