@@ -1886,3 +1886,77 @@
     animation: none !important;
   }
 }
+
+/* Responsive mobile sheet (<= 768px, e.g. Xiaomi 14T) — desktop untouched */
+@media (max-width: 768px) {
+  body.hat-docked-open,
+  body.hat-panel-open {
+    padding-right: 0 !important;
+    margin-right: 0 !important;
+  }
+
+  .hat-badge {
+    top: 58px !important;
+    bottom: auto !important;
+    right: 10px !important;
+    left: auto !important;
+    padding: 6px 10px !important;
+    font-size: 12px !important;
+    min-height: 36px !important;
+    z-index: 2050 !important;
+  }
+
+  .hat-panel[hidden] {
+    display: none !important;
+  }
+
+  .hat-panel:not([hidden]):not(.is-minimized),
+  .hat-panel.is-floating:not([hidden]):not(.is-minimized) {
+    position: fixed !important;
+    inset: 0 !important;
+    top: 0 !important;
+    right: 0 !important;
+    bottom: 0 !important;
+    left: 0 !important;
+    width: 100vw !important;
+    max-width: 100vw !important;
+    height: calc(var(--vh, 1dvh) * 100) !important;
+    max-height: 100dvh !important;
+    border-radius: 0 !important;
+    border: none !important;
+    z-index: 2200 !important;
+    display: flex !important;
+    flex-direction: column !important;
+    overflow: hidden !important;
+  }
+
+  .hat-panel-head {
+    min-height: 48px !important;
+    padding: 6px 10px !important;
+    flex-shrink: 0 !important;
+  }
+
+  .hat-panel-head button {
+    min-width: 44px !important;
+    min-height: 44px !important;
+  }
+
+  .hat-tabs {
+    overflow-x: auto !important;
+    -webkit-overflow-scrolling: touch;
+    flex-shrink: 0 !important;
+  }
+
+  .hat-tabs button {
+    min-height: 44px !important;
+    white-space: nowrap !important;
+  }
+
+  .hat-body {
+    flex: 1 1 auto !important;
+    min-height: 0 !important;
+    overflow-y: auto !important;
+    overflow-x: auto !important;
+    -webkit-overflow-scrolling: touch;
+  }
+}
