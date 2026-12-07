@@ -1238,6 +1238,7 @@ impl TeamEngine {
                 }
             }
 
+            let was_escalated = team.escalated.unwrap_or(false);
             if input.status == TaskStatus::Failed {
                 spawned_loop = maybe_spawn_repair_loop(&mut team, &input.task_id);
             }
@@ -1245,9 +1246,26 @@ impl TeamEngine {
             let sched = schedule_ready_tasks(&mut team);
             directives.extend(sched.directives);
 
-            // Notify captain when all tasks reach a terminal state.
+            // Notify captain when all tasks reach a terminal state, when review escalation triggers,
+            // or when the DAG reaches a deadlock (no active tasks and remaining pending tasks depend
+            // on failed/cancelled tasks).
             let all_done =
                 !team.tasks.is_empty() && team.tasks.iter().all(|t| t.status.is_terminal());
+            let newly_escalated = !was_escalated && team.escalated.unwrap_or(false);
+            let active_count = team.tasks.iter().filter(|t| t.status.is_active()).count();
+            let blocked_pending: Vec<String> = team
+                .tasks
+                .iter()
+                .filter(|t| t.status == TaskStatus::Pending)
+                .map(|t| t.id.clone())
+                .collect();
+            let deadlocked = !all_done
+                && !blocked_pending.is_empty()
+                && active_count == 0
+                && directives.is_empty()
+                && spawned_loop.is_empty()
+                && !team.is_halted();
+
             if all_done {
                 directives.push(EngineDirective::WakeCaptain {
                     team_id: team.id.clone(),
@@ -1256,6 +1274,33 @@ impl TeamEngine {
                         "All {} tasks in team '{}' have finished. Review results with agent_teams_status and deliver your consolidated final report. Do NOT call agent_teams_delete automatically — leave the team open so the user can inspect the Resolution tab and close/delete it manually.",
                         team.tasks.len(),
                         team.name
+                    ),
+                });
+            } else if newly_escalated {
+                directives.push(EngineDirective::WakeCaptain {
+                    team_id: team.id.clone(),
+                    captain_session_id: team.captain_session_id.clone(),
+                    message: format!(
+                        "Team '{}' escalated to Captain: review task '{}' reached the review-round limit (needs_revision). Pending downstream tasks ({}) are blocked until you intervene. Inspect with agent_teams_status and decide next steps.",
+                        team.name,
+                        input.task_id,
+                        if blocked_pending.is_empty() {
+                            "none".to_string()
+                        } else {
+                            blocked_pending.join(", ")
+                        }
+                    ),
+                });
+            } else if deadlocked {
+                directives.push(EngineDirective::WakeCaptain {
+                    team_id: team.id.clone(),
+                    captain_session_id: team.captain_session_id.clone(),
+                    message: format!(
+                        "Team '{}' escalated (DAG deadlock): task '{}' ended as '{}', no active tasks remain, and pending tasks ({}) are blocked on unsatisfied dependencies. Inspect with agent_teams_status and intervene.",
+                        team.name,
+                        input.task_id,
+                        input.status,
+                        blocked_pending.join(", ")
                     ),
                 });
             }

@@ -211,6 +211,10 @@ def _build_fallback_parent_agent(captain_session_id: str, workspace: str) -> Any
         return None
 
 
+_BOOT_SYNC_LOCK = threading.Lock()
+_PROCESS_BOOT_SYNCED = False
+
+
 class SubagentBridge:
     """Executes Rust core directives against native Hermes `ctx.subagent_lifecycle` and `delegate_task`."""
 
@@ -238,10 +242,27 @@ class SubagentBridge:
         self._activity_worker: threading.Thread | None = None
         # Watchdog & lifecycle hygiene
         self._handle_times: dict[str, tuple[float, float]] = {}  # sid -> (started_mono, last_activity_mono)
+        self._active_tool_calls: dict[str, int] = {}  # sid -> count of in-flight tool executions
         self._status_errors: dict[str, int] = {}
         self._boot_synced: bool = False
         self._poller_active: bool = False
         self._executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="hat-directive")
+
+    def touch_activity(self, subagent_id: str, *, tool_delta: int = 0) -> None:
+        """Record live subagent activity so the inactivity watchdog never kills busy workers."""
+        sid = (subagent_id or "").strip()
+        if not sid:
+            return
+        now_mono = time.monotonic()
+        with self._lock:
+            started, _last = self._handle_times.get(sid, (now_mono, now_mono))
+            self._handle_times[sid] = (started, now_mono)
+            if tool_delta:
+                cur = self._active_tool_calls.get(sid, 0) + tool_delta
+                if cur <= 0:
+                    self._active_tool_calls.pop(sid, None)
+                else:
+                    self._active_tool_calls[sid] = cur
 
     def register_child_session(self, child_session_id: str, child_subagent_id: str) -> None:
         csid = (child_session_id or "").strip()
@@ -253,6 +274,7 @@ class SubagentBridge:
             if len(self._session_to_subagent) > 256:
                 oldest = next(iter(self._session_to_subagent))
                 self._session_to_subagent.pop(oldest, None)
+        self.touch_activity(sub_id)
 
     def lookup_member_by_ids(
         self, *, subagent_id: str = "", session_id: str = "", task_id: str = ""
@@ -339,6 +361,7 @@ class SubagentBridge:
         if info is None:
             return None
         team_id, member_name, workspace, subagent_id, tool_filter = info
+        self.touch_activity(subagent_id, tool_delta=1)
         arg_preview = _summarize_tool_args(tool_name, args)
 
         # Enforce owner-declared tool policy (e.g. readonly reviewer/architect cannot write_file/patch),
@@ -394,6 +417,7 @@ class SubagentBridge:
         if info is None:
             return
         team_id, member_name, workspace, subagent_id, _tfilter = info
+        self.touch_activity(subagent_id, tool_delta=-1)
         arg_preview = _summarize_tool_args(tool_name, args)
         st = (status or "ok").lower()
         is_err = st in {"error", "failed", "cancelled"} or bool(error_message)
@@ -570,6 +594,7 @@ class SubagentBridge:
         with self._lock:
             self._handles.pop(sid, None)
             self._handle_times.pop(sid, None)
+            self._active_tool_calls.pop(sid, None)
             self._status_errors.pop(sid, None)
             self._pending_steers.pop(sid, None)
             if len(self._member_lookup) > 256:
@@ -611,14 +636,35 @@ class SubagentBridge:
         while not self._stop_event.is_set():
             if not self._boot_synced:
                 self._boot_synced = True
-                try:
-                    with self._lock:
-                        live_ids = [
-                            sid for sid in self._handles if sid not in self._terminal_reported
-                        ]
-                    self.client.recover_teams(active_subagent_ids=live_ids)
-                except Exception as exc:  # noqa: BLE001
-                    _log.debug("hermes-agent-teams boot recovery sync error: %s", exc)
+                global _PROCESS_BOOT_SYNCED
+                should_sync = False
+                with _BOOT_SYNC_LOCK:
+                    if not _PROCESS_BOOT_SYNCED:
+                        _PROCESS_BOOT_SYNCED = True
+                        should_sync = True
+                if should_sync:
+                    try:
+                        with self._lock:
+                            live_ids_set = {
+                                sid for sid in self._handles if sid not in self._terminal_reported
+                            }
+                        lifecycle = getattr(self.ctx, "subagent_lifecycle", None)
+                        list_fn = getattr(lifecycle, "list", None) if lifecycle is not None else None
+                        if callable(list_fn):
+                            try:
+                                for item in list_fn() or []:
+                                    sid_val = str(
+                                        getattr(item, "subagent_id", None)
+                                        or (item.get("subagent_id") if isinstance(item, dict) else "")
+                                        or ""
+                                    ).strip()
+                                    if sid_val:
+                                        live_ids_set.add(sid_val)
+                            except Exception:  # noqa: BLE001
+                                pass
+                        self.client.recover_teams(active_subagent_ids=sorted(live_ids_set))
+                    except Exception as exc:  # noqa: BLE001
+                        _log.debug("hermes-agent-teams boot recovery sync error: %s", exc)
             if self._stream_unsupported:
                 try:
                     self._poll_once()
@@ -683,10 +729,24 @@ class SubagentBridge:
                     now_mono = time.monotonic()
                     started_mono, last_act_mono = self._handle_times.setdefault(sid, (now_mono, now_mono))
                 if state_name in {"RUNNING", "PENDING", "STARTING"}:
-                    inactivity_limit = int(os.environ.get("HERMES_TEAMS_INACTIVITY_TIMEOUT_SECS", "600"))
-                    max_turn_limit = int(os.environ.get("HERMES_TEAMS_MAX_TURN_SECS", "1800"))
-                    if (now_mono - last_act_mono) > inactivity_limit or (now_mono - started_mono) > max_turn_limit:
-                        _log.warning("Watchdog timeout for subagent %s (member=%s)", sid, member_name)
+                    inactivity_limit = int(os.environ.get("HERMES_TEAMS_INACTIVITY_TIMEOUT_SECS", "1200"))
+                    max_turn_limit = int(os.environ.get("HERMES_TEAMS_MAX_TURN_SECS", "3600"))
+                    with self._lock:
+                        in_flight_tools = self._active_tool_calls.get(sid, 0)
+                    # Do not trigger inactivity timeout while a legitimate long-running tool call
+                    # (e.g. Gradle build, Cargo release, emulator/SSH) is actively executing; still
+                    # enforce max_turn_limit as a hard ceiling.
+                    inactive_exceeded = in_flight_tools <= 0 and (now_mono - last_act_mono) > inactivity_limit
+                    turn_exceeded = (now_mono - started_mono) > max_turn_limit
+                    if inactive_exceeded or turn_exceeded:
+                        _log.warning(
+                            "Watchdog timeout for subagent %s (member=%s, idle=%.0fs, total=%.0fs, tools=%d)",
+                            sid,
+                            member_name,
+                            now_mono - last_act_mono,
+                            now_mono - started_mono,
+                            in_flight_tools,
+                        )
                         try:
                             with _maybe_bind_parent(parent):
                                 lifecycle.cancel(handle)
@@ -1086,12 +1146,17 @@ class SubagentBridge:
 
     @staticmethod
     def _should_auto_wake_webui(message: str) -> bool:
-        """Only auto-start a WebUI Captain turn for terminal/milestone events (avoid intermediate mail spam)."""
+        """Auto-start a WebUI Captain turn for terminal, escalation, deadlock, or failure milestones."""
         low = message.lower()
         return (
             "have finished" in low
             or "revise staged team plan" in low
             or "escalat" in low
+            or "deadlock" in low
+            or "spawn error" in low
+            or "auto-recovery exhausted" in low
+            or "límite de rondas" in low
+            or "limite de rondas" in low
         )
 
     def _wake_captain_via_webui(self, captain_sid: str, message: str, workspace: str = "") -> bool:
@@ -1119,7 +1184,7 @@ class SubagentBridge:
                     _log.info("Auto-woke Captain session %s via WebUI /api/chat/start", captain_sid)
                     return True
         except Exception as exc:  # noqa: BLE001
-            _log.debug("WebUI Captain auto-wake failed for %s: %s", captain_sid, exc)
+            _log.warning("WebUI Captain auto-wake failed for %s: %s", captain_sid, exc)
         return False
 
     def _handle_wake_captain(self, d: dict[str, Any], *, workspace: str = "") -> None:

@@ -512,31 +512,53 @@ impl AppState {
             self.known_workspaces()
         };
 
-        // Collect (team_id, task_id) already queued so we never duplicate recovery directives.
+        // Collect (team_id, task_id) already queued OR in-flight (leased over SSE) so we never
+        // duplicate recovery directives.
         let mut queued_tasks_by_team: HashMap<String, HashSet<String>> = HashMap::new();
+        let collect_dir = |map: &mut HashMap<String, HashSet<String>>, dir: &EngineDirective| {
+            match dir {
+                EngineDirective::SpawnMember {
+                    team_id,
+                    task_id: Some(tid),
+                    ..
+                }
+                | EngineDirective::WakeMember {
+                    team_id,
+                    task_id: Some(tid),
+                    ..
+                } => {
+                    map.entry(team_id.clone()).or_default().insert(tid.clone());
+                }
+                _ => {}
+            }
+        };
         if let Ok(guard) = self.0.directive_queue.lock() {
             for item in &guard.1 {
-                match &item.directive {
-                    EngineDirective::SpawnMember {
-                        team_id,
-                        task_id: Some(tid),
-                        ..
+                collect_dir(&mut queued_tasks_by_team, &item.directive);
+            }
+        }
+
+        // Merge members with a recent live "running" heartbeat in ActivityStore so automatic
+        // boot/reconnect recovery never revokes an active subagent even if a fresh bridge reports
+        // an empty local handle list.
+        let now_ms = hermes_teams_core::types::now_ms();
+        let mut effective_live_subagents = live_subagents.clone();
+        if clear_errors_for_team.is_none() {
+            if let Ok(act) = self.0.activity.lock() {
+                for entry in act.runtime.values() {
+                    if entry.state == "running" && now_ms.saturating_sub(entry.updated_at) < 180_000
+                    {
+                        if let Some(ref sid) = entry.subagent_id {
+                            if !sid.is_empty() {
+                                effective_live_subagents.insert(sid.clone());
+                            }
+                        }
                     }
-                    | EngineDirective::WakeMember {
-                        team_id,
-                        task_id: Some(tid),
-                        ..
-                    } => {
-                        queued_tasks_by_team
-                            .entry(team_id.clone())
-                            .or_default()
-                            .insert(tid.clone());
-                    }
-                    _ => {}
                 }
             }
         }
 
+        let auto_grace_ms: u64 = 90_000;
         let mut recovered_count = 0usize;
         for ws in workspaces {
             if !ws.is_dir() {
@@ -548,6 +570,9 @@ impl AppState {
                     if team.is_staged() || team.is_halted() {
                         continue;
                     }
+                    if clear_errors_for_team.is_none() && team.escalated.unwrap_or(false) {
+                        continue;
+                    }
                     let mut dirty = false;
                     if clear_errors_for_team == Some(team.id.as_str()) {
                         for m in &mut team.members {
@@ -556,13 +581,23 @@ impl AppState {
                             }
                         }
                     }
-                    let skip_tasks = queued_tasks_by_team
+                    let mut skip_tasks = queued_tasks_by_team
                         .get(&team.id)
                         .cloned()
                         .unwrap_or_default();
+                    if clear_errors_for_team.is_none() {
+                        for t in &team.tasks {
+                            if t.status.is_active() {
+                                let last_touch = t.active_since.unwrap_or(0).max(t.updated_at);
+                                if now_ms.saturating_sub(last_touch) < auto_grace_ms {
+                                    skip_tasks.insert(t.id.clone());
+                                }
+                            }
+                        }
+                    }
                     let dirs = hermes_teams_core::scheduler::recover_stranded_tasks_filtered(
                         &mut team,
-                        live_subagents,
+                        &effective_live_subagents,
                         &skip_tasks,
                     );
                     if (!dirs.is_empty() || dirty) && engine.store().save_team(&team).is_ok() {
