@@ -21,25 +21,19 @@ import urllib.request
 from pathlib import Path
 from unittest import mock
 
+import re
 import shutil
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
+REPO_ROOT = Path(os.environ.get("FERRIS_SOURCE_ROOT", Path(__file__).resolve().parents[2]))
 PLUGIN_DIR = Path(__file__).resolve().parent.parent
 
 
 def _resolve_daemon_bin() -> Path:
-    candidates = [
-        REPO_ROOT / "target" / "debug" / "hermes-teamsd",
-        REPO_ROOT / "target" / "release" / "hermes-teamsd",
-        Path("/usr/local/bin/hermes-teamsd"),
-    ]
-    which = shutil.which("hermes-teamsd")
-    if which:
-        candidates.append(Path(which))
-    for cand in candidates:
-        if cand.is_file() and os.access(cand, os.X_OK):
-            return cand
-    return candidates[0]
+    path = Path(os.environ["HERMES_TEAMS_BIN"]).resolve()
+    # El paquete se identifica por SHA-256; el sufijo de ronda cambia entre integraciones.
+    if not re.fullmatch(r'hermes-teamsd-arm64-t\d+', path.name) or path.parent.name != 'paquete':
+        raise RuntimeError('only the isolated packaged candidate may run')
+    return path
 
 
 DAEMON_BIN = _resolve_daemon_bin()
@@ -121,6 +115,22 @@ class _FakeCtx:
 
     def register_command(self, name, handler, description="", **kwargs):
         pass
+
+
+def _poll_lease_ack(base_url: str, workspace: str, host: str | None = None) -> dict:
+    """Poll with a short lease, ACK every delivered id, and return the payload.
+
+    Poll is lease-based (CONTRATO §5), so a test that polls twice must settle the first
+    delivery or the second poll would be blocked by the outstanding lease.
+    """
+    qs = f"workspace={urllib.parse.quote(workspace)}"
+    if host:
+        qs += f"&host={urllib.parse.quote(host)}"
+    st, body = _http_json(base_url, "GET", f"/api/v1/directives/poll?{qs}")
+    ids = [d.get("id") for d in body.get("directives", []) if d.get("id") is not None]
+    if st == 200 and ids:
+        _http_json(base_url, "POST", "/api/v1/directives/ack", {"ids": ids})
+    return body
 
 
 def _extract_team(body: dict) -> dict:
@@ -457,7 +467,7 @@ class TestE2EAllTools(unittest.TestCase):
                 self.base_url,
                 "POST",
                 "/api/v1/team/halt",
-                {"teamId": team_id, "workspace": self.workspace, "reason": "Switching model"},
+                {"teamId": team_id, "workspace": self.workspace, "sessionId": "cap-1", "reason": "Switching model"},
             )
             self.assertEqual(st_halt, 200, f"halt failed: {halt_body}")
             halted_tasks = {t["id"]: t["status"] for t in _extract_team(halt_body)["tasks"]}
@@ -471,6 +481,7 @@ class TestE2EAllTools(unittest.TestCase):
                 {
                     "teamId": team_id,
                     "workspace": self.workspace,
+                    "sessionId": "cap-1",
                     "name": "checker",
                     "model": "gpt-5.2",
                     "provider": "openai",
@@ -542,7 +553,7 @@ class TestE2EAllTools(unittest.TestCase):
             self.base_url,
             "POST",
             "/api/v1/plan/feedback",
-            {"teamId": tid, "workspace": self.workspace, "feedback": "Looks good"},
+            {"teamId": tid, "workspace": self.workspace, "sessionId": "cap-http", "feedback": "Looks good"},
         )
         self.assertEqual(st, 200, f"plan/feedback failed: {fb}")
 
@@ -550,7 +561,7 @@ class TestE2EAllTools(unittest.TestCase):
             self.base_url,
             "POST",
             "/api/v1/plan/discard",
-            {"teamId": tid, "workspace": self.workspace},
+            {"teamId": tid, "workspace": self.workspace, "sessionId": "cap-http"},
         )
         self.assertEqual(st, 200, f"plan/discard failed: {disc}")
 
@@ -573,6 +584,15 @@ class TestE2EAllTools(unittest.TestCase):
         )
         self.assertEqual(st, 200, f"create for bind failed: {body}")
         tid2 = _extract_team(body)["id"]
+        # The task is already claimed: a bind callback must carry its run identity
+        # (CONTRATO §3), otherwise the daemon fences it as `missing_run_id`.
+        seed = next(d for d in body.get("directives", []) if d.get("task_id") == "t1")
+        identity = {
+            "directiveId": seed["directive_id"], "captainSessionId": "cap-bind",
+            "taskId": seed["task_id"],
+            "attemptId": seed["attempt_id"],
+            "runId": seed["run_id"],
+        }
 
         st, b_err = _http_json(
             self.base_url,
@@ -584,6 +604,7 @@ class TestE2EAllTools(unittest.TestCase):
                 "memberName": "m1",
                 "subagentId": "",
                 "spawnError": "simulated spawn failure",
+                **identity,
             },
         )
         self.assertEqual(st, 200, f"bind error failed: {b_err}")
@@ -598,7 +619,7 @@ class TestE2EAllTools(unittest.TestCase):
         t1 = next(t for t in t_snap_err["tasks"] if t["id"] == "t1")
         self.assertEqual(t1.get("status"), "pending")
 
-        # Re-bind with valid subagentId -> clears spawnError
+        # A bare callback cannot remove a failed launch or register a replacement.
         st, b_ok = _http_json(
             self.base_url,
             "POST",
@@ -611,7 +632,7 @@ class TestE2EAllTools(unittest.TestCase):
             },
         )
         self.assertEqual(st, 200, f"bind ok failed: {b_ok}")
-        # Verify via /api/v1/state that spawnError is cleared and id is bound
+        self.assertTrue(b_ok["ignored"])
         st_s, state_body = _http_json(
             self.base_url,
             "GET",
@@ -620,20 +641,20 @@ class TestE2EAllTools(unittest.TestCase):
         self.assertEqual(st_s, 200)
         t_snap = next(t for t in state_body["teams"] if t["id"] == tid2)
         m1_ok = next(m for m in t_snap["members"] if m["name"] == "m1")
-        self.assertIsNone(m1_ok.get("spawnError"))
-        self.assertEqual(m1_ok.get("id"), "sub-m1-ok")
+        self.assertEqual(m1_ok.get("spawnError"), "simulated spawn failure")
+        self.assertEqual(m1_ok.get("id"), m1.get("id"))
 
         # Cleanup
         _http_json(
             self.base_url,
             "POST",
             "/api/v1/team/delete",
-            {"teamId": tid2, "workspace": self.workspace},
+            {"teamId": tid2, "workspace": self.workspace, "sessionId": "cap-bind"},
         )
 
     def test_04_multiprocess_host_isolation_live(self) -> None:
-        # Drain any leftover directives first
-        _http_json(self.base_url, "GET", f"/api/v1/directives/poll?workspace={urllib.parse.quote(self.workspace)}")
+        # Settle any leftover directives first (poll is leased; ACK releases them).
+        _poll_lease_ack(self.base_url, self.workspace)
 
         # Create one team on webui and one on gateway
         st1, w_body = _http_json(
@@ -675,22 +696,12 @@ class TestE2EAllTools(unittest.TestCase):
         gw_tid = _extract_team(g_body)["id"]
 
         # Poll as gateway -> must ONLY get iso-gateway directives
-        st, g_poll = _http_json(
-            self.base_url,
-            "GET",
-            f"/api/v1/directives/poll?workspace={urllib.parse.quote(self.workspace)}&host=gateway",
-        )
-        self.assertEqual(st, 200)
+        g_poll = _poll_lease_ack(self.base_url, self.workspace, "gateway")
         g_tids = {d["directive"]["team_id"] for d in g_poll.get("directives", [])}
         self.assertEqual(g_tids, {gw_tid}, f"gateway got foreign directives: {g_tids}")
 
         # Poll as webui -> must ONLY get iso-webui directives
-        st, w_poll = _http_json(
-            self.base_url,
-            "GET",
-            f"/api/v1/directives/poll?workspace={urllib.parse.quote(self.workspace)}&host=webui",
-        )
-        self.assertEqual(st, 200)
+        w_poll = _poll_lease_ack(self.base_url, self.workspace, "webui")
         w_tids = {d["directive"]["team_id"] for d in w_poll.get("directives", [])}
         self.assertEqual(w_tids, {webui_tid}, f"webui got foreign directives: {w_tids}")
 
@@ -703,44 +714,38 @@ class TestE2EAllTools(unittest.TestCase):
         )
         self.assertEqual(st, 200, f"recover failed: {rec}")
         # Verify webui still has 0 new recovery directives
-        st, w_after = _http_json(
-            self.base_url,
-            "GET",
-            f"/api/v1/directives/poll?workspace={urllib.parse.quote(self.workspace)}&host=webui",
-        )
-        self.assertEqual(st, 200)
+        w_after = _poll_lease_ack(self.base_url, self.workspace, "webui")
         self.assertEqual(w_after.get("directives", []), [], f"gateway recover leaked to webui: {w_after}")
 
-        # Bind g1 so deleting gw_tid emits CancelMember, then delete gw_tid
+        # Bind g1 (with the claimed run identity, CONTRATO §3) so deleting gw_tid emits
+        # CancelMember, then delete gw_tid.
+        seed = next(d for d in g_body.get("directives", []) if d.get("task_id") == "t1")
         _http_json(
             self.base_url,
             "POST",
             "/api/v1/members/bind",
-            {"teamId": gw_tid, "workspace": self.workspace, "memberName": "g1", "subagentId": "sub-g1"},
+            {
+                "teamId": gw_tid,
+                "workspace": self.workspace,
+                "memberName": "g1",
+                "subagentId": "sub-g1",
+                "directiveId": seed["directive_id"], "captainSessionId": "cap-gw",
+                "taskId": seed["task_id"],
+                "attemptId": seed["attempt_id"],
+                "runId": seed["run_id"],
+            },
         )
-        _http_json(
-            self.base_url,
-            "GET",
-            f"/api/v1/directives/poll?workspace={urllib.parse.quote(self.workspace)}&host=gateway",
-        )
+        _poll_lease_ack(self.base_url, self.workspace, "gateway")
         _http_json(
             self.base_url,
             "POST",
             "/api/v1/team/delete",
-            {"teamId": gw_tid, "workspace": self.workspace},
+            {"teamId": gw_tid, "workspace": self.workspace, "sessionId": "cap-gw"},
         )
         # CancelMember must go ONLY to gateway, NOT webui
-        st, w_cancel = _http_json(
-            self.base_url,
-            "GET",
-            f"/api/v1/directives/poll?workspace={urllib.parse.quote(self.workspace)}&host=webui",
-        )
+        w_cancel = _poll_lease_ack(self.base_url, self.workspace, "webui")
         self.assertEqual(w_cancel.get("directives", []), [], f"webui got gateway CancelMember: {w_cancel}")
-        st, g_cancel = _http_json(
-            self.base_url,
-            "GET",
-            f"/api/v1/directives/poll?workspace={urllib.parse.quote(self.workspace)}&host=gateway",
-        )
+        g_cancel = _poll_lease_ack(self.base_url, self.workspace, "gateway")
         self.assertTrue(
             any(d["directive"]["kind"] == "cancel_member" for d in g_cancel.get("directives", [])),
             f"gateway missed CancelMember after delete: {g_cancel}",
@@ -751,7 +756,7 @@ class TestE2EAllTools(unittest.TestCase):
             self.base_url,
             "POST",
             "/api/v1/team/delete",
-            {"teamId": webui_tid, "workspace": self.workspace},
+            {"teamId": webui_tid, "workspace": self.workspace, "sessionId": "cap-webui"},
         )
 
     def test_05_claim_task_and_schema_audit(self) -> None:
@@ -946,7 +951,7 @@ class TestE2EAllTools(unittest.TestCase):
             self.base_url,
             "POST",
             "/api/v1/team/resolution",
-            {"teamId": tid, "workspace": self.workspace, "resolution": "Resolved in E2E"},
+            {"teamId": tid, "workspace": self.workspace, "sessionId": "cap-dl", "resolution": "Resolved in E2E"},
         )
         self.assertEqual(st, 200, f"resolution failed: {res_body}")
         st, state_body = _http_json(
@@ -958,7 +963,7 @@ class TestE2EAllTools(unittest.TestCase):
         self.assertEqual(snap.get("resolution"), "Resolved in E2E")
 
         # Cleanup
-        _http_json(self.base_url, "POST", "/api/v1/team/delete", {"teamId": tid, "workspace": self.workspace})
+        _http_json(self.base_url, "POST", "/api/v1/team/delete", {"teamId": tid, "workspace": self.workspace, "sessionId": "cap-dl"})
 
         # 3. Auto-recovery on activity runtimeState="succeeded" without closing task -> 1st recovers, 2nd exhausts
         st, ar_body = _http_json(
@@ -979,12 +984,23 @@ class TestE2EAllTools(unittest.TestCase):
         )
         self.assertEqual(st, 200)
         ar_tid = ar_body["teamId"]
-        _http_json(
-            self.base_url,
-            "POST",
-            "/api/v1/members/bind",
-            {"teamId": ar_tid, "workspace": self.workspace, "memberName": "m1", "subagentId": "sub-ar-1"},
-        )
+        def bind_order(sid, kind):
+            st, page = _http_json(self.base_url, 'GET',
+                f'/api/v1/directives/poll?workspace={urllib.parse.quote(self.workspace)}&host=webui')
+            self.assertEqual(st, 200)
+            directive = next(it['directive'] for it in page['directives']
+                             if it['directive']['kind'] == kind and it['directive']['team_id'] == ar_tid)
+            st, res = _http_json(self.base_url, 'POST', '/api/v1/members/bind', {
+                'teamId': ar_tid, 'workspace': self.workspace, 'memberName': 'm1', 'subagentId': sid,
+                'taskId': directive['task_id'], 'attemptId': directive['attempt_id'],
+                'runId': directive['run_id'], 'captainSessionId': 'cap-ar',
+                'directiveId': directive['directive_id'],
+                'previousSubagentId': directive.get('subagent_id'),
+            })
+            self.assertEqual(st, 200)
+            self.assertTrue(res.get('ok') and not res.get('ignored'), res)
+
+        bind_order('sub-ar-1', 'spawn_member')
         st, act1 = _http_json(
             self.base_url,
             "POST",
@@ -1003,13 +1019,7 @@ class TestE2EAllTools(unittest.TestCase):
         self.assertTrue(act1.get("autoRecovered"), f"Expected autoRecovered=True: {act1}")
 
         # Repeat with new subagentId -> exhausted + WakeCaptain
-        _http_json(self.base_url, "GET", f"/api/v1/directives/poll?workspace={urllib.parse.quote(self.workspace)}")
-        _http_json(
-            self.base_url,
-            "POST",
-            "/api/v1/members/bind",
-            {"teamId": ar_tid, "workspace": self.workspace, "memberName": "m1", "subagentId": "sub-ar-2"},
-        )
+        bind_order('sub-ar-2', 'wake_member')
         st, act2 = _http_json(
             self.base_url,
             "POST",
@@ -1035,7 +1045,7 @@ class TestE2EAllTools(unittest.TestCase):
             any(d["directive"]["kind"] == "wake_captain" for d in ar_poll.get("directives", [])),
             f"Expected WakeCaptain after auto-recovery exhaustion: {ar_poll}",
         )
-        _http_json(self.base_url, "POST", "/api/v1/team/delete", {"teamId": ar_tid, "workspace": self.workspace})
+        _http_json(self.base_url, "POST", "/api/v1/team/delete", {"teamId": ar_tid, "workspace": self.workspace, "sessionId": "cap-ar"})
 
     def test_08_two_live_sse_bridges_webui_and_gateway(self) -> None:
         _http_json(self.base_url, "GET", f"/api/v1/directives/poll?workspace={urllib.parse.quote(self.workspace)}")
@@ -1107,8 +1117,8 @@ class TestE2EAllTools(unittest.TestCase):
                 self.assertTrue(any(g_tid in s for s in g_seen), f"gateway SSE missed its team: {g_seen}")
                 self.assertFalse(any(w_tid in s for s in g_seen), f"gateway SSE leaked webui team: {g_seen}")
 
-                _http_json(self.base_url, "POST", "/api/v1/team/delete", {"teamId": w_tid, "workspace": self.workspace})
-                _http_json(self.base_url, "POST", "/api/v1/team/delete", {"teamId": g_tid, "workspace": self.workspace})
+                _http_json(self.base_url, "POST", "/api/v1/team/delete", {"teamId": w_tid, "workspace": self.workspace, "sessionId": "cap-sw"})
+                _http_json(self.base_url, "POST", "/api/v1/team/delete", {"teamId": g_tid, "workspace": self.workspace, "sessionId": "cap-sg"})
             finally:
                 w_bridge.stop()
                 g_bridge.stop()

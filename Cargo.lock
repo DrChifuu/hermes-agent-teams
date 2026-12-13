@@ -234,6 +234,7 @@ dependencies = [
  "hermes-teams-core",
  "serde",
  "serde_json",
+ "sha2",
  "tokio",
  "tokio-stream",
  "tower-http",

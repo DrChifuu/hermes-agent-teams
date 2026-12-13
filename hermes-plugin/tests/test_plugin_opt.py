@@ -414,6 +414,42 @@ class TestSubagentBridgeOptimization(unittest.TestCase):
         )
         self.assertNotIn("sub-1", bridge._pending_steers)
 
+    def test_watchdog_clock_and_terminal_fence(self):
+        for mode in ('busy', 'idle', 'cancel_error', 'hung_tool', 'unknown'):
+            with self.subTest(mode=mode), mock.patch.object(time, 'monotonic', return_value=3601):
+                life = mock.MagicMock()
+                life.status.return_value = types.SimpleNamespace(state='RUNNING')
+                bridge = SubagentBridge(types.SimpleNamespace(subagent_lifecycle=life), mock.MagicMock())
+                bridge._last_captain_agent = object()
+                bridge._handles['sid'] = object()
+                bridge._member_lookup['sid'] = ('team', 'qa', '/ws', None, 'cap')
+                bridge._member_runs['sid'] = {'attempt_id': 'a'}
+                bridge._handle_times['sid'] = (0, 0)
+                bridge._bind_member_with_retry = mock.Mock()
+                if mode == 'busy':
+                    bridge.touch_activity('sid')
+                if mode == 'hung_tool':
+                    bridge._active_tool_calls['sid'] = 1
+                if mode == 'cancel_error':
+                    life.cancel.side_effect = RuntimeError('transport')
+                if mode == 'unknown':
+                    life.status.side_effect = RuntimeError('unknown')
+                for _ in range(4):
+                    bridge._reconcile_handles()
+                self.assertIn('sid', bridge._handles)
+                bridge._bind_member_with_retry.assert_not_called()
+                if mode in ('busy', 'unknown'):
+                    life.cancel.assert_not_called()
+                    continue
+                life.cancel.assert_called_once()
+                life.status.return_value.state = 'CANCELLED'
+                life.result.return_value = types.SimpleNamespace()
+                bridge._reconcile_handles()
+                bridge._reconcile_handles()
+                bridge._bind_member_with_retry.assert_called_once()
+                self.assertIn('Watchdog', bridge._bind_member_with_retry.call_args.kwargs['spawn_error'])
+                self.assertNotIn('sid', bridge._handles)
+
     def test_watchdog_respects_active_tool_and_touch_activity(self) -> None:
         fake_handle = types.SimpleNamespace(subagent_id="sub-busy")
         fake_lifecycle = mock.MagicMock()

@@ -74,6 +74,67 @@
   animation: hatPulse 1.3s ease-in-out infinite;
 }
 
+/* F3 — transport failure is visible, never silent (P2-3). */
+.hat-badge-dot.is-offline {
+  background: var(--hat-red);
+}
+
+/* `hidden` must win over the badge's explicit `display: inline-flex`, otherwise the pill
+   floats on top of the open panel's header (pre-existing overlap, fixed here). */
+.hat-badge[hidden] {
+  display: none !important;
+}
+
+.hat-badge-alert {
+  color: var(--hat-red);
+  font-weight: 700;
+}
+
+.hat-conn-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 10px;
+  padding: 8px 14px;
+  border-bottom: 1px solid var(--hat-border);
+  /* Opaque mix: a translucent red would let the chat text show through and look broken. */
+  background: color-mix(in srgb, var(--hat-red) 14%, var(--hat-bg2));
+  color: var(--hat-text);
+  font: 500 12px/1.35 var(--font-ui, system-ui, sans-serif);
+}
+
+.hat-conn-banner.is-error {
+  border-left: 3px solid var(--hat-red);
+}
+
+.hat-conn-title {
+  color: var(--hat-red);
+  font-weight: 700;
+}
+
+.hat-conn-detail {
+  font-family: var(--font-mono, ui-monospace, monospace);
+  font-size: 11.5px;
+  opacity: 0.9;
+  word-break: break-word;
+}
+
+.hat-conn-hint {
+  color: var(--hat-muted);
+}
+
+.hat-head-owner {
+  font-family: var(--font-mono, ui-monospace, monospace);
+  font-size: 11px;
+  color: var(--hat-muted);
+}
+
+.hat-empty-note {
+  margin-top: 6px;
+  font-size: 12px;
+  color: var(--hat-muted);
+}
+
 /* Main workspace panel */
 .hat-panel {
   position: fixed;
@@ -1620,6 +1681,22 @@
   background: var(--hat-bg2);
 }
 
+/* F3 — transport failure notice above the composer (no image, red accent). */
+.hat-chat-banner.is-error .hat-chat-banner-main {
+  border-color: color-mix(in srgb, var(--hat-red) 55%, var(--hat-border));
+  background: color-mix(in srgb, var(--hat-red) 16%, var(--hat-bg2));
+  cursor: default;
+}
+
+.hat-chat-banner.is-error .hat-chat-banner-title {
+  color: var(--hat-red);
+}
+
+.hat-chat-banner.is-error .hat-chat-banner-main:hover {
+  border-color: var(--hat-red);
+  transform: none;
+}
+
 .hat-chat-banner-main:hover {
   border-color: var(--hat-rust);
   transform: translateY(-1px);
@@ -1960,3 +2037,6 @@
     -webkit-overflow-scrolling: touch;
   }
 }
+
+.hat-panel-head { cursor: grab; user-select: none; }
+.hat-panel-head:active { cursor: grabbing; }

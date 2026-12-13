@@ -85,6 +85,8 @@ pub fn validate_dependencies(existing: &[TeamTask], task_id: &str, deps: &[Strin
         slot.dependencies = deps.to_vec();
     } else {
         simulated.push(TeamTask {
+            write_scopes: None,
+            run_id: None,
             profile_seed_id: None,
             id: task_id.to_string(),
             subject: String::new(),

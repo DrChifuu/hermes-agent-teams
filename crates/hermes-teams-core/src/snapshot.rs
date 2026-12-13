@@ -1,5 +1,5 @@
 use crate::dag::{compute_depths, direct_unlocks, unsatisfied_dependencies};
-use crate::store::TeamStore;
+use crate::store::{ArchiveSummary, TeamStore};
 use crate::types::{MemberStatus, PlanReviewState, TaskKind, TaskStatus, TeamPhase, TeamState};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -312,6 +312,53 @@ fn build_team_snapshot_with_dir(
     }
 }
 
+/// Project one `ArchiveSummary` as a list snapshot: metadata + stats, no tasks/members detail.
+///
+/// The archive list only needs counts and labels; shipping every task output was the 3 MB /
+/// 111 ms path measured in t21/B3. `GET /api/v1/team?archived=1` still returns the full team.
+fn archived_summary_snapshot(store: &TeamStore, s: &ArchiveSummary) -> TeamSnapshot {
+    let workspace = store
+        .root()
+        .parent()
+        .map(|p| p.to_string_lossy().to_string())
+        .filter(|w| !w.is_empty());
+    TeamSnapshot {
+        id: s.team_id.clone(),
+        name: s.name.clone(),
+        workspace,
+        description: s.description.clone(),
+        captain_session_id: s.captain_session_id.clone(),
+        captain_provider: s.captain_provider.clone(),
+        captain_model: s.captain_model.clone(),
+        captain_reasoning_effort: None,
+        captain_host: s.captain_host.clone(),
+        phase: s.phase,
+        plan_review_state: None,
+        archived: true,
+        halted: s.halted,
+        escalated: s.escalated,
+        resolution: s.resolution.clone(),
+        approved_at: s.approved_at,
+        halted_at: None,
+        halt_reason: None,
+        created_at: s.created_at,
+        updated_at: s.updated_at,
+        stats: TeamStats {
+            total: s.task_count,
+            completed: s.completed_count,
+            in_progress: 0,
+            waiting_deps: 0,
+            pending_ready: 0,
+            failed: 0,
+            cancelled: 0,
+            member_count: s.member_count,
+            message_count: s.message_count,
+        },
+        members: Vec::new(),
+        tasks: Vec::new(),
+    }
+}
+
 /// Collect active + archived snapshots for a workspace, optionally filtering active teams to one captain session.
 /// Archived teams are workspace-scoped history and are always returned so the Archive tab stays populated.
 pub fn collect_workspace_activity(
@@ -338,10 +385,31 @@ pub fn collect_workspace_activity_opts(
         .collect();
 
     if include_archived {
+        // Archive list from the durable index (t24/B3): summaries keep `stats` and team
+        // metadata but never ship task outputs or inbox detail. A 33-archive workspace cost
+        // 111 ms / 3 MB when every `team.json` was snapshotted; the index is one small file.
+        // Full detail stays on demand via `GET /api/v1/team?archived=1`.
+        if let Some(summaries) = store.archive_summaries(filter_sid) {
+            let archived: Vec<TeamSnapshot> = summaries
+                .into_iter()
+                .map(|s| archived_summary_snapshot(store, &s))
+                .collect();
+            let archived_count = archived.len();
+            return WorkspaceActivityPayload {
+                teams,
+                archived,
+                archived_count,
+            };
+        }
+        // Legacy archive without an index (rebuilt on the next daemon start / archive op):
+        // keep the historical full snapshot instead of hiding history from the panel.
         let archived: Vec<TeamSnapshot> = store
             .list_archived_teams()
             .unwrap_or_default()
             .into_iter()
+            // Archived history is scoped to the same session/workspace as the active teams:
+            // a session must never receive another session's archive (CONTRATO §6, A §7 F3).
+            .filter(|t| filter_sid.is_none_or(|sid| t.captain_session_id == sid))
             .map(|t| build_team_snapshot(store, &t, true))
             .collect();
         let archived_count = archived.len();
@@ -351,7 +419,13 @@ pub fn collect_workspace_activity_opts(
             archived_count,
         }
     } else {
-        let archived_count = store.count_archived_teams();
+        // Session-scoped counter: a session must not even learn how many archives others hold.
+        let archived_count = if let Some(sid) = filter_sid {
+            // Indexed count: nunca deserializa los `team.json` archivados (t21/B3).
+            store.count_archived_teams_for_session(sid)
+        } else {
+            store.count_archived_teams()
+        };
         WorkspaceActivityPayload {
             teams,
             archived: Vec::new(),

@@ -197,11 +197,61 @@ pub fn maybe_spawn_repair_loop(team: &mut TeamState, failed_review_id: &str) -> 
         return Vec::new();
     }
 
-    let source_task = review
+    // A repair must know which artifact it is fixing: without `reviewedTaskId` the coverage
+    // cannot be derived deterministically, so escalate with the findings instead of inventing
+    // `in_scope: ["."]` / `verify: ["echo verified"]` (A §8.2: 0 repairs assigned blindly).
+    let Some(source_task) = review
         .reviewed_task_id
         .as_deref()
         .and_then(|id| team.find_task(id))
-        .cloned();
+        .cloned()
+    else {
+        team.escalated = Some(true);
+        return Vec::new();
+    };
+
+    // The writer must be able to write: a read-only reviewer can never own a `repair`.
+    let writable = |name: &str| {
+        team.find_member(name)
+            .filter(|m| m.status != crate::types::MemberStatus::Removed)
+            .is_some_and(|m| !crate::scopes::policy_is_readonly(m.tool_policy.as_deref()))
+    };
+    let repair_assignee = source_task
+        .assignee
+        .clone()
+        .filter(|name| writable(name))
+        .or_else(|| {
+            team.members
+                .iter()
+                .filter(|m| m.status != crate::types::MemberStatus::Removed)
+                .filter(|m| !crate::scopes::policy_is_readonly(m.tool_policy.as_deref()))
+                .map(|m| m.name.clone())
+                .next()
+        });
+
+    // Deterministic coverage: finding files first (sorted, de-duplicated), then declared inScope.
+    let mut coverage: Vec<String> = review
+        .findings
+        .as_ref()
+        .map(|fs| fs.iter().filter_map(|f| f.file.clone()).collect::<Vec<_>>())
+        .unwrap_or_default();
+    coverage = crate::scopes::normalize_write_scopes(&coverage).unwrap_or_default();
+    coverage.sort();
+    coverage.dedup();
+    if coverage.is_empty() {
+        let declared = source_task.in_scope.clone().unwrap_or_default();
+        coverage = crate::scopes::normalize_write_scopes(&declared).unwrap_or_default();
+    }
+    let repair_verify = source_task.verify.clone().unwrap_or_default();
+
+    let Some(repair_assignee) = repair_assignee else {
+        team.escalated = Some(true);
+        return Vec::new();
+    };
+    if coverage.is_empty() || repair_verify.is_empty() {
+        team.escalated = Some(true);
+        return Vec::new();
+    }
 
     let next_round = current_round + 1;
     let now = now_ms();
@@ -215,12 +265,9 @@ pub fn maybe_spawn_repair_loop(team: &mut TeamState, failed_review_id: &str) -> 
         .map(|fs| fs.iter().map(|f| f.id.clone()).collect())
         .unwrap_or_default();
 
-    let repair_assignee = source_task
-        .as_ref()
-        .and_then(|t| t.assignee.clone())
-        .or_else(|| review.assignee.clone());
-
     let repair_task = TeamTask {
+        write_scopes: None,
+        run_id: None,
         profile_seed_id: None,
         id: repair_id.clone(),
         subject: format!("Repair findings from {} (round {next_round})", review.id),
@@ -229,7 +276,7 @@ pub fn maybe_spawn_repair_loop(team: &mut TeamState, failed_review_id: &str) -> 
             review.id
         )),
         status: TaskStatus::Pending,
-        assignee: repair_assignee,
+        assignee: Some(repair_assignee),
         dependencies: Vec::new(),
         output: None,
         attempt: None,
@@ -242,19 +289,13 @@ pub fn maybe_spawn_repair_loop(team: &mut TeamState, failed_review_id: &str) -> 
         verdict: None,
         findings: None,
         objective: Some(format!("Resolve all findings from review {}", review.id)),
-        in_scope: source_task
-            .as_ref()
-            .and_then(|t| t.in_scope.clone())
-            .or_else(|| Some(vec![".".to_string()])),
-        out_of_scope: source_task.as_ref().and_then(|t| t.out_of_scope.clone()),
+        in_scope: Some(coverage),
+        out_of_scope: source_task.out_of_scope.clone(),
         acceptance: Some(vec![format!(
             "All findings from {} resolved and verified",
             review.id
         )]),
-        verify: source_task
-            .as_ref()
-            .and_then(|t| t.verify.clone())
-            .or_else(|| Some(vec!["echo verified".to_string()])),
+        verify: Some(repair_verify),
         deliverables: None,
         non_goals: None,
         changed_paths: None,
@@ -269,7 +310,7 @@ pub fn maybe_spawn_repair_loop(team: &mut TeamState, failed_review_id: &str) -> 
         reviewed_during_drift: None,
         verdict_start_snapshot: None,
         contract_snapshot: None,
-        source_task_id: source_task.as_ref().map(|t| t.id.clone()),
+        source_task_id: Some(source_task.id.clone()),
         finding_source_task_ids: Some(vec![review.id.clone()]),
         source_finding_ids: Some(finding_ids),
         coverage_of: review.coverage_of.clone(),
@@ -284,6 +325,8 @@ pub fn maybe_spawn_repair_loop(team: &mut TeamState, failed_review_id: &str) -> 
     team.task_seq += 1;
     let next_review_id = format!("t{}", team.task_seq);
     let next_review_task = TeamTask {
+        write_scopes: None,
+        run_id: None,
         profile_seed_id: None,
         id: next_review_id.clone(),
         subject: format!("Re-review {repair_id} (round {next_round})"),

@@ -209,6 +209,8 @@
             kind: t.kind || undefined,
             objective: t.objective || undefined,
             inScope: t.inScope || undefined,
+            // CONTRATO §2: the editor must not drop `writeScopes` on plan → draft → edit_plan.
+            writeScopes: Array.isArray(t.writeScopes) ? t.writeScopes.slice() : undefined,
             outOfScope: t.outOfScope || undefined,
             acceptance: t.acceptance || undefined,
             verify: t.verify || undefined,
@@ -657,6 +659,7 @@
           kind: t.kind,
           objective: t.objective,
           inScope: t.inScope,
+          writeScopes: Array.isArray(t.writeScopes) ? t.writeScopes : undefined,
           outOfScope: t.outOfScope,
           acceptance: t.acceptance,
           verify: t.verify,

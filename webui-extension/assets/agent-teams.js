@@ -114,6 +114,11 @@
       statusHalted: 'Detenido',
       statusDone: 'Finalizado',
       statusArchived: 'Archivado',
+      connOffline: 'Sin conexión con hermes-teamsd',
+      connRetry: 'reintentando por el proxy…',
+      connShowingLast: 'mostrando el último estado conocido',
+      connOwner: 'sesión',
+      connHidden: 'equipos de otras sesiones ocultos',
       dispatched: 'Capitán asignó',
       liveTitle: 'Agentes en segundo plano',
       liveSubtitle: 'Actividad real de herramientas, subagentes y buzón P2P',
@@ -225,6 +230,11 @@
       statusHalted: 'Halted',
       statusDone: 'Completed',
       statusArchived: 'Archived',
+      connOffline: 'No connection to hermes-teamsd',
+      connRetry: 'retrying through the proxy…',
+      connShowingLast: 'showing the last known state',
+      connOwner: 'session',
+      connHidden: 'teams from other sessions hidden',
       dispatched: 'Assigned',
       liveTitle: 'Background Agents',
       liveSubtitle: 'Real-time tool calls, subagent status, and P2P mailbox stream',
@@ -386,6 +396,23 @@
     captainRoutes: {}, // sessionId -> { provider, model, fetched }
     sse: null,
     pollTimer: null,
+    // F3/F4 (CONTRATO §6): session-scoped state, explicit transport health, incremental polling.
+    workspace: '', // last workspace known for this session (never global)
+    connection: 'idle', // 'idle' | 'online' | 'degraded' | 'offline'
+    lastError: '',
+    lastSuccessAt: 0,
+    lastErrorAt: 0,
+    transportFailures: 0,
+    detailTeam: null, // full snapshot of the inspected archived team (B3/t28)
+    detailError: '',
+    detailLoading: false,
+    stateEtag: '', // ETag of the lightweight (include_archived=0) snapshot
+    stateEtagArchived: '', // ETag of the snapshot that includes archived teams
+    stateInFlight: null, // in-flight promise (single poll per panel)
+    stateEpoch: 0, // bumped on session change; stale responses are discarded
+    stateForceRender: false,
+    hiddenTeams: 0, // teams of other sessions/workspaces filtered out of the payload
+    lastFailedPath: '',
   };
 
   function detectCurrentSessionId() {
@@ -417,43 +444,154 @@
     return '';
   }
 
-  async function apiFetch(path, options) {
-    const proxyBase = getProxyBase();
-    const bases = uiState.apiBase === 'direct' ? [DIRECT_BASE, proxyBase] : [proxyBase, DIRECT_BASE];
-    let lastErr = null;
-    for (const base of bases) {
-      const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 8000);
-      try {
-        const res = await fetch(
-          `${base}${path}`,
-          Object.assign({ credentials: 'same-origin', signal: controller.signal }, options)
-        );
-        clearTimeout(timeoutId);
-        if (res.ok) {
-          uiState.apiBase = base === DIRECT_BASE ? 'direct' : 'proxy';
-          return await res.json();
-        }
-        const errBody = await res.json().catch(() => null);
-        if (res.status === 403 || res.status === 404) {
-          if (errBody && errBody.ok === false && typeof errBody.error === 'string') {
-            const appErr = new Error(errBody.error);
-            appErr._httpAppError = true;
-            throw appErr;
-          }
-          lastErr = new Error(`HTTP ${res.status}`);
-          continue;
-        }
-        const appErr = new Error((errBody && errBody.error) || `HTTP ${res.status}`);
-        appErr._httpAppError = true;
-        throw appErr;
-      } catch (err) {
-        clearTimeout(timeoutId);
-        if (err && err._httpAppError) throw err;
-        lastErr = err;
-      }
+  // Workspace of the current WebUI session, when the host exposes it. Used only as a query
+  // hint for `/state` and as a mutation guard; the panel never falls back to a global list.
+  function detectCurrentWorkspace() {
+    try {
+      const globalS = typeof S !== 'undefined' ? S : window.S;
+      const sess = globalS && globalS.session;
+      const fromSession = sess && (sess.workspace || sess.cwd || sess.project_root);
+      if (fromSession) return String(fromSession).trim();
+      const fromGlobal = globalS && (globalS.workspace || globalS.cwd);
+      if (fromGlobal) return String(fromGlobal).trim();
+    } catch (_e) {}
+    return uiState.workspace || '';
+  }
+
+  // The loopback port is never a silent fallback: only an explicit opt-in (WebUI setting or a
+  // window flag for local debugging) allows it (P2-2).
+  function directBaseEnabled() {
+    try {
+      if (window.__HERMES_AGENT_TEAMS_ALLOW_DIRECT__ === true) return true;
+      const flag = extHandle && extHandle.settings ? extHandle.settings.get('allow_direct_base') : false;
+      return flag === true || flag === 'true';
+    } catch (_e) {
+      return false;
     }
-    throw lastErr || new Error('hermes-teamsd unreachable');
+  }
+
+  function selectedBase() {
+    return uiState.apiBase === 'direct' && directBaseEnabled() ? DIRECT_BASE : getProxyBase();
+  }
+
+  function isTransportStatus(status) {
+    return status === 502 || status === 503 || status === 504;
+  }
+
+  function noteTransportOk(path) {
+    // A success on an unrelated endpoint (settings, activity) must not hide a failing `/state`:
+    // the offline flag only clears when the endpoint that failed answers again.
+    if (uiState.connection === 'offline' && path && uiState.lastFailedPath && path !== uiState.lastFailedPath) {
+      uiState.lastSuccessAt = Date.now();
+      return false;
+    }
+    const wasDown = uiState.connection === 'offline' || uiState.connection === 'degraded';
+    uiState.connection = 'online';
+    uiState.lastSuccessAt = Date.now();
+    uiState.transportFailures = 0;
+    uiState.lastError = '';
+    uiState.lastFailedPath = '';
+    return wasDown;
+  }
+
+  function noteTransportError(err, path) {
+    uiState.connection = 'offline';
+    uiState.lastError = String((err && err.message) || err || 'sin conexión');
+    uiState.lastErrorAt = Date.now();
+    uiState.transportFailures += 1;
+    uiState.lastFailedPath = path || '';
+  }
+
+  function readEtag(res) {
+    try {
+      if (res && res.headers && typeof res.headers.get === 'function') {
+        const v = res.headers.get('ETag') || res.headers.get('etag');
+        return v ? String(v) : '';
+      }
+    } catch (_e) {}
+    return '';
+  }
+
+  // One request, one base. A 502/red is a transport error: it is surfaced to the UI and
+  // retried against the same proxy — never silently redirected to the loopback port.
+  async function fetchJson(path, options) {
+    const opt = options || {};
+    const base = opt.direct === true && directBaseEnabled() ? DIRECT_BASE : selectedBase();
+    const headers = Object.assign({}, opt.headers || {});
+    if (opt.ifNoneMatch) headers['If-None-Match'] = opt.ifNoneMatch;
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 8000);
+    let res;
+    try {
+      res = await fetch(
+        `${base}${path}`,
+        Object.assign({}, opt, { headers, credentials: 'same-origin', signal: controller.signal })
+      );
+    } catch (err) {
+      clearTimeout(timeoutId);
+      const e = new Error(`transporte: ${(err && err.message) || 'hermes-teamsd unreachable'}`);
+      e._transport = true;
+      throw e;
+    }
+    clearTimeout(timeoutId);
+    const etag = readEtag(res);
+    if (res.status === 304) return { notModified: true, etag };
+    if (res.ok) {
+      const data = await res.json();
+      return { data, etag };
+    }
+    if (isTransportStatus(res.status)) {
+      const e = new Error(`HTTP ${res.status}`);
+      e._transport = true;
+      e.status = res.status;
+      throw e;
+    }
+    const errBody = await res.json().catch(() => null);
+    const appErr = new Error((errBody && errBody.error) || `HTTP ${res.status}`);
+    appErr._httpAppError = true;
+    appErr.status = res.status;
+    throw appErr;
+  }
+
+  async function apiFetch(path, options) {
+    try {
+      const out = await fetchJson(path, options);
+      if (out.notModified) return null;
+      noteTransportOk(path);
+      return out.data;
+    } catch (err) {
+      if (err && err._transport) noteTransportError(err, path);
+      throw err;
+    }
+  }
+
+  // Session + workspace travel with every mutation; a team owned by another session is never
+  // mutated from this panel (P1-8). `sessionId` is camelCase because operations are camelCase.
+  function mutationContext(team) {
+    const ctx = {};
+    const sid = detectCurrentSessionId();
+    if (sid) ctx.sessionId = sid;
+    const ws = (team && team.workspace) || uiState.workspace || detectCurrentWorkspace();
+    if (ws) ctx.workspace = ws;
+    return ctx;
+  }
+
+  function assertOwnTeam(team) {
+    if (!team) throw new Error('sin_equipo');
+    const sid = detectCurrentSessionId();
+    const owner = String(team.captainSessionId || '').trim();
+    if (sid && owner && owner !== sid) {
+      // Never mutate another session's team: stop before building the request and say so.
+      uiState.lastError = 'equipo_de_otra_sesion';
+      uiState.lastErrorAt = Date.now();
+      try {
+        render();
+      } catch (_e) {}
+      const err = new Error('equipo_de_otra_sesion');
+      err._httpAppError = true;
+      throw err;
+    }
+    return true;
   }
 
   function readWebUiSessionRoute(sid) {
@@ -539,6 +677,8 @@
     }
     try {
       const params = new URLSearchParams({ team_id: team.id });
+      const sid = detectCurrentSessionId();
+      if (sid) params.set('session_id', sid);
       if (team.workspace) params.set('workspace', team.workspace);
       if (team.archived) params.set('archived', 'true');
       const data = await apiFetch(`/api/v1/activity?${params.toString()}`);
@@ -560,47 +700,139 @@
     }
   }
 
-  async function refreshState(forceRender, opts) {
-    try {
-      const sid = detectCurrentSessionId();
-      if (sid && sid !== uiState.lastSessionId) {
-        uiState.lastSessionId = sid;
-        uiState.selectedTeamId = null;
-        uiState.selectedTaskId = null;
-        uiState.editorDirty = false;
-        forceRender = true;
+  // Strict client-side filter: only teams of this session (and, when both are known, this
+  // workspace). `/state` is already scoped, but the panel never trusts a global list (P1-8).
+  function ownTeams(list, sid, workspace) {
+    const all = Array.isArray(list) ? list : [];
+    if (!sid) return { kept: [], hidden: all.length };
+    let hidden = 0;
+    const kept = all.filter((t) => {
+      const owner = String((t && t.captainSessionId) || '').trim();
+      if (!owner || owner !== sid) {
+        hidden += 1;
+        return false;
       }
-      const wantArchived = Boolean(
-        (opts && opts.includeArchived) || uiState.tab === 'archive'
-      );
-      // Lightweight polling (`include_archived=0`) avoids re-serializing all archived teams every 1.5s.
-      const data = await apiFetch(
-        wantArchived ? '/api/v1/state?include_archived=1' : '/api/v1/state?include_archived=0'
-      );
-      const nextTeams = (data && data.teams) || [];
-      const nextArchived = wantArchived
-        ? (data && data.archived) || []
+      const ws = String((t && t.workspace) || '').trim();
+      if (workspace && ws && ws !== workspace) {
+        hidden += 1;
+        return false;
+      }
+      return true;
+    });
+    return { kept, hidden };
+  }
+
+  async function refreshState(forceRender, opts) {
+    const sid = detectCurrentSessionId();
+    if (sid !== uiState.lastSessionId) {
+      // Session switch inside the Hermes SPA: drop the previous session's selection and ETags
+      // so a late response for the old session can never paint this one (P1-8/P2-4).
+      uiState.lastSessionId = sid;
+      uiState.selectedTeamId = null;
+      uiState.selectedTaskId = null;
+      uiState.editorDirty = false;
+      uiState.stateEtag = '';
+      uiState.stateEtagArchived = '';
+      // A full detail snapshot belongs to the session that requested it (t28/B3).
+      uiState.detailTeam = null;
+      uiState.detailError = '';
+      uiState.detailLoading = false;
+      uiState.stateEpoch += 1;
+      forceRender = true;
+    }
+    if (uiState.stateInFlight) {
+      // One request in flight per panel: SSE, timer, clicks and turn hooks share it (P2-4).
+      if (forceRender) uiState.stateForceRender = true;
+      return uiState.stateInFlight;
+    }
+    const epoch = uiState.stateEpoch;
+    // A response is stale if the session changed while the request was in flight, even before
+    // the next poll bumps the epoch. Stale payloads are dropped, never painted (P2-4).
+    const isStale = () => epoch !== uiState.stateEpoch || detectCurrentSessionId() !== sid;
+    const dropStale = () => {
+      uiState.stateForceRender = true;
+      setTimeout(() => {
+        if (!uiState.stateInFlight) void refreshState(true);
+      }, 0);
+      return null;
+    };
+    const run = (async () => {
+      const workspace = detectCurrentWorkspace();
+      if (workspace) uiState.workspace = workspace;
+      const wantArchived = Boolean((opts && opts.includeArchived) || uiState.tab === 'archive');
+      const params = new URLSearchParams();
+      if (sid) params.set('session_id', sid);
+      if (workspace) params.set('workspace', workspace);
+      params.set('include_archived', wantArchived ? '1' : '0');
+      const knownEtag = wantArchived ? uiState.stateEtagArchived : uiState.stateEtag;
+      let out;
+      try {
+        out = await fetchJson(
+          `/api/v1/state?${params.toString()}`,
+          knownEtag ? { ifNoneMatch: knownEtag } : undefined
+        );
+      } catch (err) {
+        if (!err || !err._transport) {
+          // Application error (403/404/500 con cuerpo {ok:false,error}): no es un fallo de
+          // transporte, pero tampoco se silencia ni se deja caer en una promesa rechazada.
+          uiState.lastError = String((err && err.message) || err || 'error');
+          uiState.lastErrorAt = Date.now();
+          render();
+          return null;
+        }
+        const wasDown = uiState.connection === 'offline';
+        noteTransportError(err, '/api/v1/state');
+        // Keep the last known state on screen; announce the failure instead of freezing silently.
+        if (!wasDown) render();
+        return null;
+      }
+      const recovered = noteTransportOk('/api/v1/state');
+      if (isStale()) return dropStale();
+      if (out.notModified) {
+        if (out.etag) {
+          if (wantArchived) uiState.stateEtagArchived = out.etag;
+          else uiState.stateEtag = out.etag;
+        }
+        if (recovered) render();
+        return uiState.payload;
+      }
+      const data = out.data || {};
+      const activeFiltered = ownTeams(data.teams || [], sid, workspace);
+      const archivedSource = wantArchived
+        ? (data.archived || [])
         : uiState.payload.archived || [];
+      const archivedFiltered = wantArchived
+        ? ownTeams(archivedSource, sid, workspace)
+        : { kept: archivedSource, hidden: 0 };
+      uiState.hiddenTeams = activeFiltered.hidden + archivedFiltered.hidden;
+      const nextTeams = activeFiltered.kept;
+      const nextArchived = archivedFiltered.kept;
       const nextArchivedCount =
-        data && typeof data.archivedCount === 'number'
-          ? data.archivedCount
-          : nextArchived.length;
+        data && typeof data.archivedCount === 'number' ? data.archivedCount : nextArchived.length;
+      if (wantArchived && out.etag) uiState.stateEtagArchived = out.etag;
+      if (!wantArchived && out.etag) uiState.stateEtag = out.etag;
       if (wantArchived) uiState.archivedLoaded = true;
       const nextPayload = { teams: nextTeams, archived: nextArchived };
-      const nextSig = JSON.stringify({ teams: nextTeams, archivedCount: nextArchivedCount, archLen: nextArchived.length, archSig: wantArchived ? nextArchived : null });
+      const nextSig = JSON.stringify({
+        teams: nextTeams,
+        archivedCount: nextArchivedCount,
+        archLen: nextArchived.length,
+        archSig: wantArchived ? nextArchived : null,
+      });
       const changed = nextSig !== uiState.lastPayloadSig;
       uiState.payload = nextPayload;
       uiState.archivedCount = nextArchivedCount;
       uiState.lastPayloadSig = nextSig;
 
       const autoOpen = extHandle && extHandle.settings ? extHandle.settings.get('auto_open_panel') : true;
-      if (autoOpen && !uiState._userClosed && uiState.payload.teams && uiState.payload.teams.length > 0 && !uiState.open) {
+      // Never auto-open for another session's team: `nextTeams` is already this session's.
+      if (autoOpen && !uiState._userClosed && nextTeams.length > 0 && !uiState.open) {
         uiState.open = true;
         forceRender = true;
       }
 
       const activeTeam = currentTeam();
-      (uiState.payload.teams || []).forEach((t) => {
+      nextTeams.forEach((t) => {
         void ensureCaptainRoute(t);
       });
       if (activeTeam) {
@@ -611,8 +843,11 @@
       if (uiState.open && uiState.tab === 'live') {
         actChanged = await refreshActivity(activeTeam, true);
       }
+      if (isStale()) return dropStale();
 
-      if (!forceRender && !changed && !actChanged) return;
+      const effectiveForce = forceRender || uiState.stateForceRender || recovered;
+      uiState.stateForceRender = false;
+      if (!effectiveForce && !changed && !actChanged) return nextPayload;
 
       const editingStaged =
         uiState.tab === 'active' &&
@@ -630,12 +865,18 @@
           (panel.contains(document.activeElement) &&
             document.activeElement &&
             document.activeElement.tagName === 'TEXTAREA'));
-      if (!forceRender && (editingStaged || editingInlineMember || editingResolution)) return;
+      if (!effectiveForce && (editingStaged || editingInlineMember || editingResolution)) return nextPayload;
 
       render();
-    } catch (_err) {
-      if (forceRender) render();
-    }
+      return nextPayload;
+    })();
+    // `finally` runs before any awaiter resumes, so the next poll can never observe a stale
+    // "in flight" flag and dedupe itself into a lost refresh.
+    const tracked = run.finally(() => {
+      if (uiState.stateInFlight === tracked) uiState.stateInFlight = null;
+    });
+    uiState.stateInFlight = tracked;
+    return tracked;
   }
 
   let _sseRetryTimer = null;
@@ -653,25 +894,23 @@
     if (!uiState.apiBase) {
       return;
     }
-    if (uiState.apiBase === 'proxy' && _sseRetries >= 2) {
-      return;
-    }
     try {
       const base = uiState.apiBase === 'direct' ? DIRECT_BASE : getProxyBase();
       const url = `${base}/api/v1/events`;
       const es = new EventSource(url, { withCredentials: true });
       es.addEventListener('team_update', () => {
         _sseRetries = 0;
+        if (uiState.stateInFlight) return; // a poll is already in flight: do not overlap (P2-4)
         void refreshState();
       });
       es.onerror = () => {
         es.close();
         uiState.sse = null;
         _sseRetries += 1;
-        if (uiState.apiBase === 'proxy' && _sseRetries >= 2) {
-          return;
-        }
-        const delayMs = Math.min(15000, 3000 * _sseRetries);
+        // Never give up permanently: `visibilitychange` resets the backoff (P2-4). SSE may be
+        // unavailable through the proxy while `/state` still works, so this stays a background
+        // retry instead of a route change.
+        const delayMs = Math.min(30000, 3000 * Math.min(10, _sseRetries));
         _sseRetryTimer = setTimeout(() => {
           _sseRetryTimer = null;
           connectSse();
@@ -687,6 +926,118 @@
   const badge = document.createElement('button');
   badge.type = 'button';
   badge.className = 'hat-badge';
+
+  // --- Draggable .hat-badge (click < 5px opens panel; drag >= 5px repositions) ---
+  (function initBadgeDrag() {
+    const KEY = "hat_badge_pos";
+    try {
+      const saved = JSON.parse(localStorage.getItem(KEY) || "null");
+      if (saved && typeof saved.left === "number" && typeof saved.top === "number") {
+        badge.style.left = Math.max(8, Math.min(window.innerWidth - 140, saved.left)) + "px";
+        badge.style.top = Math.max(8, Math.min(window.innerHeight - 44, saved.top)) + "px";
+        badge.style.right = "auto";
+      }
+    } catch {}
+    let drag = null;
+    let suppressClick = false;
+    badge.style.cursor = "grab";
+    badge.addEventListener("pointerdown", (ev) => {
+      if (ev.button !== 0) return;
+      const r = badge.getBoundingClientRect();
+      drag = { x: ev.clientX, y: ev.clientY, left: r.left, top: r.top, moved: false };
+      try { badge.setPointerCapture(ev.pointerId); } catch {}
+    });
+    badge.addEventListener("pointermove", (ev) => {
+      if (!drag) return;
+      const dx = ev.clientX - drag.x;
+      const dy = ev.clientY - drag.y;
+      if (!drag.moved && Math.hypot(dx, dy) < 5) return;
+      drag.moved = true;
+      badge.style.cursor = "grabbing";
+      const r = badge.getBoundingClientRect();
+      const nl = Math.max(8, Math.min(window.innerWidth - r.width - 8, drag.left + dx));
+      const nt = Math.max(8, Math.min(window.innerHeight - r.height - 8, drag.top + dy));
+      badge.style.left = nl + "px";
+      badge.style.top = nt + "px";
+      badge.style.right = "auto";
+    });
+    const endDrag = () => {
+      if (!drag) return;
+      badge.style.cursor = "grab";
+      if (drag.moved) {
+        suppressClick = true;
+        setTimeout(() => { suppressClick = false; }, 120);
+        const r = badge.getBoundingClientRect();
+        try { localStorage.setItem(KEY, JSON.stringify({ left: Math.round(r.left), top: Math.round(r.top) })); } catch {}
+      }
+      drag = null;
+    };
+    badge.addEventListener("pointerup", endDrag);
+    badge.addEventListener("pointercancel", endDrag);
+    badge.addEventListener("click", (ev) => {
+      if (suppressClick) {
+        ev.preventDefault();
+        ev.stopImmediatePropagation();
+      }
+    }, true);
+  })();
+
+
+  // --- Draggable .hat-badge (click < 5px opens panel; drag >= 5px repositions) ---
+  (function initBadgeDrag() {
+    const KEY = "hat_badge_pos";
+    try {
+      const saved = JSON.parse(localStorage.getItem(KEY) || "null");
+      if (saved && typeof saved.left === "number" && typeof saved.top === "number") {
+        badge.style.left = Math.max(8, Math.min(window.innerWidth - 140, saved.left)) + "px";
+        badge.style.top = Math.max(8, Math.min(window.innerHeight - 44, saved.top)) + "px";
+        badge.style.right = "auto";
+      }
+    } catch {}
+    let drag = null;
+    let suppressClick = false;
+    badge.style.cursor = "grab";
+    badge.addEventListener("pointerdown", (ev) => {
+      if (ev.button !== 0) return;
+      const r = badge.getBoundingClientRect();
+      drag = { x: ev.clientX, y: ev.clientY, left: r.left, top: r.top, moved: false };
+      try { badge.setPointerCapture(ev.pointerId); } catch {}
+    });
+    badge.addEventListener("pointermove", (ev) => {
+      if (!drag) return;
+      const dx = ev.clientX - drag.x;
+      const dy = ev.clientY - drag.y;
+      if (!drag.moved && Math.hypot(dx, dy) < 5) return;
+      drag.moved = true;
+      badge.style.cursor = "grabbing";
+      const r = badge.getBoundingClientRect();
+      const nl = Math.max(8, Math.min(window.innerWidth - r.width - 8, drag.left + dx));
+      const nt = Math.max(8, Math.min(window.innerHeight - r.height - 8, drag.top + dy));
+      badge.style.left = nl + "px";
+      badge.style.top = nt + "px";
+      badge.style.right = "auto";
+    });
+    const endDrag = () => {
+      if (!drag) return;
+      badge.style.cursor = "grab";
+      if (drag.moved) {
+        suppressClick = true;
+        setTimeout(() => { suppressClick = false; }, 120);
+        const r = badge.getBoundingClientRect();
+        try { localStorage.setItem(KEY, JSON.stringify({ left: Math.round(r.left), top: Math.round(r.top) })); } catch {}
+      }
+      drag = null;
+    };
+    badge.addEventListener("pointerup", endDrag);
+    badge.addEventListener("pointercancel", endDrag);
+    badge.addEventListener("click", (ev) => {
+      if (suppressClick) {
+        ev.preventDefault();
+        ev.stopImmediatePropagation();
+      }
+    }, true);
+  })();
+
   badge.id = 'hermes-agent-teams-badge';
   badge.addEventListener('click', () => {
     uiState.open = !uiState.open;
@@ -741,7 +1092,16 @@
       uiState.selectedTaskId = null;
       uiState.archiveDeleteArmedId = null;
       uiState.archiveClearAllArmed = false;
+      uiState.detailTeam = null;
+      uiState.detailError = '';
       render();
+      const inspectTeam = (uiState.payload.archived || []).find(
+        (t) => t.id === uiState.selectedTeamId
+      );
+      if (inspectTeam) {
+        assertOwnTeam(inspectTeam);
+        void loadTeamDetail(inspectTeam);
+      }
       return;
     }
     if (action === 'archive-back') {
@@ -749,6 +1109,8 @@
       uiState.selectedTeamId = null;
       uiState.selectedTaskId = null;
       uiState.deleteArmed = false;
+      uiState.detailTeam = null;
+      uiState.detailError = '';
       render();
       return;
     }
@@ -764,10 +1126,15 @@
         return;
       }
       uiState.archiveDeleteArmedId = null;
+      const archTeam = (uiState.payload.archived || []).find((t) => t.id === tid);
+      if (!archTeam) return; // not a team of this session: never mutate it
+      assertOwnTeam(archTeam);
       await apiFetch('/api/v1/team/delete', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ teamId: tid, workspace: ws || undefined, archived: true }),
+        body: JSON.stringify(
+          Object.assign({ teamId: tid, workspace: ws || undefined, archived: true }, mutationContext(archTeam))
+        ),
       });
       await refreshState(true, { includeArchived: true });
       return;
@@ -785,10 +1152,13 @@
       uiState.archiveClearAllArmed = false;
       for (const t of archivedList) {
         try {
+          assertOwnTeam(t);
           await apiFetch('/api/v1/team/delete', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ teamId: t.id, workspace: t.workspace || undefined, archived: true }),
+            body: JSON.stringify(
+              Object.assign({ teamId: t.id, workspace: t.workspace || undefined, archived: true }, mutationContext(t))
+            ),
           });
         } catch (_e) {}
       }
@@ -824,7 +1194,7 @@
         const res = await apiFetch('/api/v1/settings', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ fullAccess: next }),
+          body: JSON.stringify(Object.assign({ fullAccess: next }, mutationContext(null))),
         });
         uiState.fullAccess = !!(res && res.fullAccess);
         uiState.fullAccessLoaded = true;
@@ -843,14 +1213,16 @@
       }
       uiState.stopArmed = false;
       uiState.deleteArmed = false;
+      assertOwnTeam(team);
       await apiFetch('/api/v1/team/halt', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          teamId: team.id,
-          workspace: team.workspace,
-          reason: 'Paused from Hermes WebUI',
-        }),
+        body: JSON.stringify(
+          Object.assign(
+            { teamId: team.id, workspace: team.workspace, reason: 'Paused from Hermes WebUI' },
+            mutationContext(team)
+          )
+        ),
       });
       await refreshState(true);
       return;
@@ -859,14 +1231,16 @@
       ev.stopPropagation();
       uiState.stopArmed = false;
       uiState.deleteArmed = false;
+      assertOwnTeam(team);
       await apiFetch('/api/v1/team/resume', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          teamId: team.id,
-          workspace: team.workspace,
-          reason: 'Resumed from Hermes WebUI',
-        }),
+        body: JSON.stringify(
+          Object.assign(
+            { teamId: team.id, workspace: team.workspace, reason: 'Resumed from Hermes WebUI' },
+            mutationContext(team)
+          )
+        ),
       });
       await refreshState(true);
       return;
@@ -880,14 +1254,16 @@
         return;
       }
       uiState.deleteArmed = false;
+      assertOwnTeam(team);
       await apiFetch('/api/v1/team/delete', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          teamId: team.id,
-          workspace: team.workspace,
-          archived: !!team.archived,
-        }),
+        body: JSON.stringify(
+          Object.assign(
+            { teamId: team.id, workspace: team.workspace, archived: !!team.archived },
+            mutationContext(team)
+          )
+        ),
       });
       uiState.selectedTeamId = null;
       uiState.selectedTaskId = null;
@@ -978,6 +1354,33 @@
   function renderChatBanner() {
     if (!mountChatBanner()) {
       chatBanner.hidden = true;
+      return;
+    }
+    // F3: a transport failure is announced in the chat surface too, even with the panel
+    // closed — the operator must not see a frozen panel with no diagnosis (P2-3).
+    if (uiState.connection === 'offline' && !uiState.open) {
+      chatBanner.hidden = false;
+      chatBanner.className = 'hat-chat-banner is-error';
+      chatBanner.innerHTML = `
+        <div class="hat-chat-banner-main" role="status" aria-live="polite">
+          <div class="hat-chat-banner-body">
+            <div class="hat-chat-banner-top">
+              <span class="hat-chat-banner-title">⚠ ${esc(tr('connOffline'))}</span>
+              <span class="hat-chat-banner-tasks">${esc(tr('connShowingLast'))} · ${esc(tr('connRetry'))}</span>
+            </div>
+            <div class="hat-chat-banner-models"><span class="hat-chat-chip">${esc(uiState.lastError)}</span></div>
+          </div>
+          <button type="button" class="hat-btn-secondary hat-chat-banner-cta" data-action="open-conn-detail">${esc(tr('chatOpenTeam'))} 🦀</button>
+        </div>`;
+      const openBtn = chatBanner.querySelector('[data-action="open-conn-detail"]');
+      if (openBtn) {
+        openBtn.addEventListener('click', (ev) => {
+          ev.stopPropagation();
+          uiState.open = true;
+          uiState._userClosed = false;
+          render();
+        });
+      }
       return;
     }
     const sid = detectCurrentSessionId();
@@ -1110,6 +1513,38 @@
     }, 120);
   });
 
+  // Session-fenced full detail for one archived team (t28/B3). The daemon rejects requests
+  // without a session/workspace or from another session; the client re-checks ownership
+  // before touching uiState, so a foreign snapshot is never rendered.
+  async function loadTeamDetail(teamSummary) {
+    const sid = detectCurrentSessionId();
+    if (!sid || !teamSummary || !teamSummary.id) return;
+    uiState.detailLoading = true;
+    uiState.detailError = '';
+    uiState.detailTeam = null;
+    render();
+    const params = new URLSearchParams({ team_id: teamSummary.id, archived: '1' });
+    if (teamSummary.workspace) params.set('workspace', teamSummary.workspace);
+    params.set('session_id', sid);
+    try {
+      const data = await apiFetch(`/api/v1/team/detail?${params.toString()}`);
+      if (detectCurrentSessionId() !== sid || uiState.selectedTeamId !== teamSummary.id) return;
+      const team = data && data.team;
+      if (!team || String(team.captainSessionId || '').trim() !== sid) {
+        uiState.detailTeam = null;
+        uiState.detailError = 'equipo_de_otra_sesion';
+      } else {
+        uiState.detailTeam = { id: team.id, sessionId: sid, team };
+      }
+    } catch (err) {
+      uiState.detailTeam = null;
+      uiState.detailError = String((err && err.message) || err || 'detalle_no_disponible');
+    } finally {
+      uiState.detailLoading = false;
+      render();
+    }
+  }
+
   function currentTeam() {
     const activeTeams = uiState.payload.teams || [];
     const archivedTeams = uiState.payload.archived || [];
@@ -1122,25 +1557,34 @@
             : archivedTeams
           : activeTeams;
     if (!Array.isArray(list) || !list.length) return null;
+    const sid = detectCurrentSessionId();
+    // Session isolation (P1-8): only teams owned by this chat session are selectable.
+    // There is no "first live team" fallback — a foreign team is never auto-selected.
+    const own = sid ? list.filter((t) => String((t && t.captainSessionId) || '').trim() === sid) : [];
+    if (!own.length) return null;
     if (uiState.selectedTeamId) {
-      const found = list.find((t) => t.id === uiState.selectedTeamId);
-      if (found) return found;
+      const found = own.find((t) => t.id === uiState.selectedTeamId);
+      if (found) {
+        // B3/t28: the archive list ships summaries only; the inspected team renders from the
+        // session-fenced detail snapshot so its tasks are finally visible.
+        const detail = uiState.detailTeam;
+        const sidNow = detectCurrentSessionId();
+        if (
+          uiState.tab === 'archive' &&
+          detail &&
+          detail.id === found.id &&
+          String(detail.sessionId || '') === sidNow
+        ) {
+          return Object.assign({}, found, detail.team, { workspace: found.workspace });
+        }
+        return found;
+      }
     }
     if (uiState.tab !== 'archive') {
-      const sid = detectCurrentSessionId();
-      if (sid) {
-        const ownActive = list.find((t) => t.captainSessionId === sid && !t.halted);
-        if (ownActive) return ownActive;
-      }
       // Prefer an active/staged (non-halted) team over a halted one when auto-selecting.
-      const nonHalted = list.find((t) => !t.halted);
-      if (nonHalted) return nonHalted;
-      if (sid) {
-        const ownAny = list.find((t) => t.captainSessionId === sid);
-        if (ownAny) return ownAny;
-      }
+      return own.find((t) => !t.halted) || own[0];
     }
-    return list[0];
+    return own[0];
   }
 
   function statusMeta(team) {
@@ -1160,13 +1604,16 @@
       (t) => !t.halted && (t.members || []).some((m) => m.activity === 'working')
     );
 
+    const offline = uiState.connection === 'offline';
     badge.innerHTML = `
       <img class="hat-badge-img" src="${esc(art.LEAD_ART)}" alt="Ferris Captain" />
-      <span>${esc(tr('title'))}</span>
-      <span class="hat-badge-dot${busy ? ' is-busy' : ''}"></span>
+      <span>${esc(offline ? tr('connOffline') : tr('title'))}</span>
+      <span class="hat-badge-dot${busy ? ' is-busy' : ''}${offline ? ' is-offline' : ''}"></span>
       ${activeCount ? `<span>${activeCount}</span>` : ''}
+      ${offline ? `<span class="hat-badge-alert" title="${esc(uiState.lastError)}">⚠</span>` : ''}
     `;
 
+    badge.hidden = uiState.open;
     panel.hidden = !uiState.open;
     panel.classList.toggle('is-floating', uiState.floating);
     panel.classList.toggle('is-minimized', uiState.minimized);
@@ -1259,7 +1706,7 @@
                   team.phase !== 'staged'
                     ? ` · <span class="hat-timer${hasActiveWork(team) ? ' is-live' : ''}" data-hat-timer-team="${esc(team.id)}">⏱ ${esc(formatDuration(computeTeamElapsedMs(team)))}</span>`
                     : ''
-                }</div>`
+                } · <span class="hat-head-owner" title="${esc(tr('connOwner'))}: ${esc(team.captainSessionId || '')}">#${esc(team.id)}</span></div>`
               : '<div class="hat-head-meta"></div>'
           }
           <div class="hat-head-controls">
@@ -1290,6 +1737,15 @@
           </div>
         </div>
       </div>
+      ${
+        uiState.connection === 'offline'
+          ? `<div class="hat-conn-banner is-error" role="status" aria-live="polite">
+              <span class="hat-conn-title">⚠ ${esc(tr('connOffline'))}</span>
+              <span class="hat-conn-detail">${esc(uiState.lastError)}</span>
+              <span class="hat-conn-hint">${esc(tr('connRetry'))} · ${esc(tr('connShowingLast'))}</span>
+            </div>`
+          : ''
+      }
       <div class="hat-tabs">
         <button type="button" class="hat-tab${uiState.tab === 'active' ? ' is-active' : ''}" data-tab="active">
           ${esc(tr('activeTab'))} (${activeTeams.length})
@@ -1346,12 +1802,30 @@
       return;
     }
 
+    // B3/t28: the inspected team loads its full snapshot on demand (session-fenced).
+    if (uiState.tab === 'archive' && uiState.selectedTeamId && !uiState.detailTeam) {
+      const msg = uiState.detailError
+        ? `${esc(uiState.detailError)}`
+        : uiState.detailLoading
+          ? 'Cargando detalle…'
+          : 'Detalle no disponible.';
+      body.innerHTML = `
+        <div class="hat-empty-state">
+          <img src="${esc(art.LEAD_ART)}" alt="Captain Ferris" />
+          <div><strong>${msg}</strong></div>
+          <button type="button" class="hat-btn-secondary" data-action="archive-back">← ${esc(tr('archiveBack'))}</button>
+        </div>`;
+      restoreScroll();
+      return;
+    }
+
     if (!team) {
       body.innerHTML = `
         <div class="hat-empty-state">
           <img src="${esc(art.LEAD_ART)}" alt="Captain Ferris" />
           <div><strong>${esc(tr('emptyTitle'))}</strong></div>
           <p>${esc(tr('emptyHint'))}</p>
+          ${uiState.hiddenTeams ? `<p class="hat-empty-note">${esc(uiState.hiddenTeams)} ${esc(tr('connHidden'))}</p>` : ''}
         </div>`;
       return;
     }
@@ -1369,34 +1843,37 @@
           await apiFetch('/api/v1/plan/edit', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(Object.assign({ teamId, workspace: team.workspace }, draft)),
+            body: JSON.stringify(Object.assign({ teamId, workspace: team.workspace }, draft, mutationContext(team))),
           });
           uiState.editorDirty = false;
           await refreshState(true);
         },
         onApprove: async (teamId) => {
+          assertOwnTeam(team);
           await apiFetch('/api/v1/plan/approve', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ teamId, workspace: team.workspace }),
+            body: JSON.stringify(Object.assign({ teamId, workspace: team.workspace }, mutationContext(team))),
           });
           uiState.editorDirty = false;
           await refreshState(true);
         },
         onFeedback: async (teamId) => {
+          assertOwnTeam(team);
           await apiFetch('/api/v1/plan/feedback', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ teamId, workspace: team.workspace }),
+            body: JSON.stringify(Object.assign({ teamId, workspace: team.workspace }, mutationContext(team))),
           });
           uiState.editorDirty = false;
           await refreshState(true);
         },
         onDiscard: async (teamId) => {
+          assertOwnTeam(team);
           await apiFetch('/api/v1/plan/discard', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ teamId, workspace: team.workspace }),
+            body: JSON.stringify(Object.assign({ teamId, workspace: team.workspace }, mutationContext(team))),
           });
           uiState.editorDirty = false;
           await refreshState(true);
@@ -1406,6 +1883,8 @@
     }
 
     if (uiState.tab === 'archive' && team) {
+      // The loading placeholder (and any previous selection) must not survive the real render.
+      body.innerHTML = '';
       const backBar = document.createElement('div');
       backBar.className = 'hat-archive-backbar';
       backBar.innerHTML = `<button type="button" class="hat-btn-ghost" data-action="archive-back">${esc(tr('archiveBack'))}</button>`;
@@ -1487,6 +1966,22 @@
         return `<span class="hat-seg status-${esc(cls)}" title="${esc(t.id)}: ${esc(t.subject)}"></span>`;
       })
       .join('');
+
+    // An archived team has no live handles: its durable task list (with each turn's output)
+    // is the useful view, so it is rendered inline (t28/B3).
+    const archivedTaskRows = !team.archived
+      ? ''
+      : tasks
+          .map((t) => {
+            const out = String(t.output || '').trim();
+            return `<li class="hat-arch-task">
+              <button type="button" class="hat-task-chip status-${esc(t.status || 'pending')}" data-select-task="${esc(t.id)}">${esc(t.id)}</button>
+              <span class="hat-arch-subject">${esc(t.subject || '')}</span>
+              <span class="hat-arch-status">${esc(t.status || '')}</span>
+              ${out ? `<div class="hat-arch-output">${esc(out.slice(0, 400))}${out.length > 400 ? '…' : ''}</div>` : ''}
+            </li>`;
+          })
+          .join('');
 
     const memberRows = members
       .map((m) => {
@@ -1584,7 +2079,7 @@
               ${chips ? `<div class="hat-member-tasks"><span class="hat-member-role">${esc(tr('dispatched'))}</span>${chips}</div>` : ''}
               ${inlineEditorHtml}
             </div>
-            <div class="hat-member-ratio">${m.completedTasks}/${m.totalTasks}</div>
+            <div class="hat-member-ratio">${m.completedTasks || 0}/${m.totalTasks || 0}</div>
           </div>`;
       })
       .join('');
@@ -1661,6 +2156,14 @@
           </div>
           <div id="hat-dag-mount"></div>
           ${selectedTask ? renderTaskInspector(selectedTask) : ''}
+          ${
+            team.archived
+              ? `<div class="hat-arch-tasks-block">
+                  <div class="hat-dag-title">☰ Tareas archivadas (${tasks.length})</div>
+                  <ul class="hat-arch-tasks">${archivedTaskRows || '<li class="hat-arch-task">Sin tareas registradas.</li>'}</ul>
+                </div>`
+              : ''
+          }
         </div>
       </div>
     `;
@@ -1755,17 +2258,23 @@
           uiState.editingMember.error = '';
           render();
           try {
+            assertOwnTeam(team);
             await apiFetch('/api/v1/member/update', {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({
-                teamId: team.id,
-                workspace: team.workspace,
-                name: uiState.editingMember.name,
-                provider: uiState.editingMember.provider,
-                model: uiState.editingMember.model,
-                reasoningEffort: uiState.editingMember.reasoningEffort,
-              }),
+              body: JSON.stringify(
+                Object.assign(
+                  {
+                    teamId: team.id,
+                    workspace: team.workspace,
+                    name: uiState.editingMember.name,
+                    provider: uiState.editingMember.provider,
+                    model: uiState.editingMember.model,
+                    reasoningEffort: uiState.editingMember.reasoningEffort,
+                  },
+                  mutationContext(team)
+                )
+              ),
             });
             uiState.editingMember = null;
             await refreshState(true);
@@ -1937,7 +2446,7 @@
               ${esc(currentLine)}
             </div>
             <div class="hat-live-card-foot">
-              <span>${toolCount} ${esc(tr('liveTools'))} · ${m.completedTasks}/${m.totalTasks} ${esc(tr('done'))}</span>
+              <span>${toolCount} ${esc(tr('liveTools'))} · ${m.completedTasks || 0}/${m.totalTasks || 0} ${esc(tr('done'))}</span>
               ${
                 rt && rt.startedAt
                   ? `<span class="hat-timer${effectiveState === 'running' ? ' is-live' : ''}"${effectiveState === 'running' ? ` data-hat-timer-start="${esc(rt.startedAt)}"` : ''}>⏱ ${esc(formatDuration((effectiveState === 'running' ? Date.now() : (rt.updatedAt || Date.now())) - rt.startedAt))}</span>`
@@ -2112,14 +2621,13 @@
         const val = ta ? ta.value : uiState.resolutionDraft;
         saveResBtn.disabled = true;
         try {
+          assertOwnTeam(team);
           await apiFetch('/api/v1/team/resolution', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              teamId: team.id,
-              workspace: team.workspace,
-              resolution: val,
-            }),
+            body: JSON.stringify(
+              Object.assign({ teamId: team.id, workspace: team.workspace, resolution: val }, mutationContext(team))
+            ),
           });
           uiState.resolutionDirty = false;
           uiState.resolutionDraft = val;
@@ -2199,6 +2707,167 @@
     }
   }
 
+
+  // Free-floating window drag + shared z-index focus (v29)
+  (function initHatWindowDrag() {
+    function bringToFront() {
+      window.__hermesWinZ = Math.max(window.__hermesWinZ || 2100, 2100) + 1;
+      panel.style.zIndex = String(window.__hermesWinZ);
+    }
+    function applySavedPos() {
+      if (!uiState.floating) {
+        panel.style.left = '';
+        panel.style.top = '';
+        panel.style.right = '';
+        return;
+      }
+      try {
+        const raw = localStorage.getItem('hat_window_pos');
+        if (!raw) return;
+        const pos = JSON.parse(raw);
+        if (typeof pos.left === 'number' && typeof pos.top === 'number') {
+          const maxL = Math.max(8, window.innerWidth - 120);
+          const maxT = Math.max(8, window.innerHeight - 80);
+          panel.style.left = `${Math.max(8, Math.min(maxL, pos.left))}px`;
+          panel.style.top = `${Math.max(8, Math.min(maxT, pos.top))}px`;
+          panel.style.right = 'auto';
+        }
+      } catch { /* ignore */ }
+    }
+    panel.addEventListener('pointerdown', (ev) => {
+      bringToFront();
+      if (ev.button !== 0) return;
+      const t = ev.target;
+      if (!(t instanceof Element)) return;
+      if (t.closest('button, input, select, a, textarea')) return;
+      if (!t.closest('.hat-panel-head, [data-drag-handle="true"]')) return;
+      const rect = panel.getBoundingClientRect();
+      const startX = ev.clientX;
+      const startY = ev.clientY;
+      const origLeft = rect.left;
+      const origTop = rect.top;
+      let moved = false;
+      const onMove = (m) => {
+        const dx = m.clientX - startX;
+        const dy = m.clientY - startY;
+        if (!moved && Math.hypot(dx, dy) < 4) return;
+        if (!moved) {
+          moved = true;
+          uiState.floating = true;
+          panel.classList.add('is-floating');
+          panel.style.right = 'auto';
+        }
+        const maxL = Math.max(8, window.innerWidth - 120);
+        const maxT = Math.max(8, window.innerHeight - 80);
+        const nl = Math.max(8, Math.min(maxL, origLeft + dx));
+        const nt = Math.max(8, Math.min(maxT, origTop + dy));
+        panel.style.left = `${Math.round(nl)}px`;
+        panel.style.top = `${Math.round(nt)}px`;
+      };
+      const onUp = () => {
+        window.removeEventListener('pointermove', onMove);
+        window.removeEventListener('pointerup', onUp);
+        window.removeEventListener('pointercancel', onUp);
+        if (moved) {
+          const r = panel.getBoundingClientRect();
+          try {
+            localStorage.setItem('hat_window_pos', JSON.stringify({ left: Math.round(r.left), top: Math.round(r.top) }));
+          } catch { /* ignore */ }
+        }
+      };
+      window.addEventListener('pointermove', onMove);
+      window.addEventListener('pointerup', onUp);
+      window.addEventListener('pointercancel', onUp);
+    });
+    panel.addEventListener('click', (ev) => {
+      const t = ev.target;
+      if (t instanceof Element && t.closest('[data-action="toggle-float"]')) {
+        setTimeout(applySavedPos, 0);
+      }
+    });
+    setTimeout(applySavedPos, 0);
+  })();
+
+  // Free-floating window drag + shared z-index focus (v29)
+  (function initHatWindowDrag() {
+    function bringToFront() {
+      window.__hermesWinZ = Math.max(window.__hermesWinZ || 2100, 2100) + 1;
+      panel.style.zIndex = String(window.__hermesWinZ);
+    }
+    function applySavedPos() {
+      if (!uiState.floating) {
+        panel.style.left = '';
+        panel.style.top = '';
+        panel.style.right = '';
+        return;
+      }
+      try {
+        const raw = localStorage.getItem('hat_window_pos');
+        if (!raw) return;
+        const pos = JSON.parse(raw);
+        if (typeof pos.left === 'number' && typeof pos.top === 'number') {
+          const maxL = Math.max(8, window.innerWidth - 120);
+          const maxT = Math.max(8, window.innerHeight - 80);
+          panel.style.left = `${Math.max(8, Math.min(maxL, pos.left))}px`;
+          panel.style.top = `${Math.max(8, Math.min(maxT, pos.top))}px`;
+          panel.style.right = 'auto';
+        }
+      } catch { /* ignore */ }
+    }
+    panel.addEventListener('pointerdown', (ev) => {
+      bringToFront();
+      if (ev.button !== 0) return;
+      const t = ev.target;
+      if (!(t instanceof Element)) return;
+      if (t.closest('button, input, select, a, textarea')) return;
+      if (!t.closest('.hat-panel-head, [data-drag-handle="true"]')) return;
+      const rect = panel.getBoundingClientRect();
+      const startX = ev.clientX;
+      const startY = ev.clientY;
+      const origLeft = rect.left;
+      const origTop = rect.top;
+      let moved = false;
+      const onMove = (m) => {
+        const dx = m.clientX - startX;
+        const dy = m.clientY - startY;
+        if (!moved && Math.hypot(dx, dy) < 4) return;
+        if (!moved) {
+          moved = true;
+          uiState.floating = true;
+          panel.classList.add('is-floating');
+          panel.style.right = 'auto';
+        }
+        const maxL = Math.max(8, window.innerWidth - 120);
+        const maxT = Math.max(8, window.innerHeight - 80);
+        const nl = Math.max(8, Math.min(maxL, origLeft + dx));
+        const nt = Math.max(8, Math.min(maxT, origTop + dy));
+        panel.style.left = `${Math.round(nl)}px`;
+        panel.style.top = `${Math.round(nt)}px`;
+      };
+      const onUp = () => {
+        window.removeEventListener('pointermove', onMove);
+        window.removeEventListener('pointerup', onUp);
+        window.removeEventListener('pointercancel', onUp);
+        if (moved) {
+          const r = panel.getBoundingClientRect();
+          try {
+            localStorage.setItem('hat_window_pos', JSON.stringify({ left: Math.round(r.left), top: Math.round(r.top) }));
+          } catch { /* ignore */ }
+        }
+      };
+      window.addEventListener('pointermove', onMove);
+      window.addEventListener('pointerup', onUp);
+      window.addEventListener('pointercancel', onUp);
+    });
+    panel.addEventListener('click', (ev) => {
+      const t = ev.target;
+      if (t instanceof Element && t.closest('[data-action="toggle-float"]')) {
+        setTimeout(applySavedPos, 0);
+      }
+    });
+    setTimeout(applySavedPos, 0);
+  })();
+
   // Subscribe to Hermes WebUI official turn lifecycle hooks
   if (extHandle && extHandle.events && extHandle.events.on) {
     extHandle.events.on('turn:start', () => void refreshState());
@@ -2214,13 +2883,18 @@
       (t) => !t.halted && t.phase !== 'staged' && !isTeamFinished(t)
     );
     const fast = hasRunning || (uiState.open && uiState.tab === 'live');
-    const delay = document.hidden ? 10000 : fast ? 1500 : uiState.open ? 4000 : 3000;
+    const baseDelay = document.hidden ? 10000 : fast ? 1500 : uiState.open ? 4000 : 3000;
+    // Backoff while the transport is down (max 15 s). Keeps <= 2 req/s in every state (P2-4).
+    const retryDelay =
+      uiState.connection === 'offline'
+        ? Math.min(15000, baseDelay * Math.max(1, Math.min(8, uiState.transportFailures || 1)))
+        : baseDelay;
     uiState.pollTimer = window.setTimeout(async () => {
-      if (!document.hidden) {
+      if (!document.hidden && !uiState.stateInFlight) {
         await refreshState();
       }
       scheduleNextPoll();
-    }, delay);
+    }, retryDelay);
   }
 
   // React quickly when user switches chat sessions inside the Hermes SPA
@@ -2252,9 +2926,53 @@
 
   document.addEventListener('visibilitychange', () => {
     if (!document.hidden) {
-      void refreshState();
+      _sseRetries = 0; // back to the tab: retry SSE with a clean backoff
+      if (!uiState.sse) connectSse();
+      if (!uiState.stateInFlight) void refreshState();
     }
   });
+
+  // Explicit refresh hook for the WebUI host and the panel contract tests. It only schedules
+  // the same session-scoped poll; it grants no extra privileges and carries no token.
+  window.__hermesAgentTeamsRefresh = function (force) {
+    return refreshState(force !== false);
+  };
+  // Read-only snapshot for the host / contract tests (no mutation path, no token).
+  window.__hermesAgentTeamsState = function () {
+    return {
+      payload: uiState.payload,
+      sessionId: uiState.lastSessionId,
+      workspace: uiState.workspace,
+      epoch: uiState.stateEpoch,
+      connection: uiState.connection,
+      lastError: uiState.lastError,
+      lastSuccessAt: uiState.lastSuccessAt,
+      etag: uiState.stateEtag,
+      hiddenTeams: uiState.hiddenTeams,
+      inFlight: !!uiState.stateInFlight,
+      tab: uiState.tab,
+      selectedTeamId: uiState.selectedTeamId,
+      detailTeam: uiState.detailTeam,
+      detailError: uiState.detailError,
+      detailLoading: uiState.detailLoading,
+    };
+  };
+
+  // Contract-test hook (B3/t28): inspect one archived team exactly like the "Ver" button,
+  // including the session-fenced `/api/v1/team/detail` load. No mutation, no token.
+  window.__hermesAgentTeamsInspect = async function (teamId) {
+    uiState.open = true; // same as clicking the badge before inspecting
+    uiState.tab = 'archive';
+    uiState.selectedTeamId = teamId || null;
+    uiState.selectedTaskId = null;
+    uiState.detailTeam = null;
+    uiState.detailError = '';
+    // Same sequence as opening the Archive tab: the summaries arrive with include_archived.
+    await refreshState(true, { includeArchived: true });
+    const summary = (uiState.payload.archived || []).find((t) => t.id === teamId);
+    if (!summary) return null;
+    return loadTeamDetail(summary);
+  };
 
   refreshState().then(() => {
     void refreshSettings();

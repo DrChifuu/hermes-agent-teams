@@ -1,7 +1,9 @@
 use crate::dag::{is_task_ready, unsatisfied_dependencies};
 use crate::error::{Result, TeamsError};
+use crate::scopes::{validate_objective, validate_prompt};
 use crate::types::{
-    gen_token, now_ms, EngineDirective, MemberStatus, TaskStatus, TeamState, TeamTask,
+    gen_token, gen_uuid_v4, new_directive_id, now_ms, Delivery, EngineDirective, MemberStatus,
+    TaskStatus, TeamState, TeamTask,
 };
 
 /// Result of a scheduling pass: newly claimed `(member_name, task_id, attempt_id)` triples
@@ -94,7 +96,16 @@ pub fn claim_task(
 
     let next_attempt = task_snapshot.attempt.unwrap_or(0) + 1;
     let attempt_id = gen_token("att", u64::from(next_attempt));
+    // Execution identity: random UUID v4, generated here and persisted before any directive.
+    let run_id = gen_uuid_v4();
     let now = now_ms();
+
+    // Prompt precheck before mutating: an oversized objective must never produce a silent claim.
+    validate_objective(task_id, task_snapshot.objective.as_deref())?;
+    validate_prompt(
+        task_id,
+        &build_task_dispatch_prompt(team, &task_snapshot, &attempt_id),
+    )?;
 
     let task = team
         .find_task_mut(task_id)
@@ -103,15 +114,23 @@ pub fn claim_task(
     task.assignee = Some(claimer.to_string());
     task.attempt = Some(next_attempt);
     task.attempt_id = Some(attempt_id.clone());
+    task.run_id = Some(run_id.clone());
     task.start_work_timer(now);
     task.updated_at = now;
     let claimed_task = task.clone();
+    team.runs.insert(claimed_task.id.clone(), run_id.clone());
 
     let mut directives = Vec::new();
     if claimer != "captain" {
         let prompt = build_task_dispatch_prompt(team, &claimed_task, &attempt_id);
         let team_id = team.id.clone();
         let captain_session_id = team.captain_session_id.clone();
+        // t50/HANDOFF-PREVIOUS-SID: the assign carries a stable id derived from the execution
+        // identity (task + attempt + run). A retried mutation or recovery re-emits the *same*
+        // order instead of a second one, and the id is still unique per execution so a later
+        // attempt gets its own.
+        let assign_id =
+            crate::types::assignment_directive_id(&team_id, &claimed_task.id, &attempt_id, &run_id);
         if let Some(member) = team.find_member_mut(claimer) {
             member.status = MemberStatus::Working;
             let role = member
@@ -121,6 +140,7 @@ pub fn claim_task(
             if member.id.is_empty() {
                 // Lazy spawn: launch member directly with its first claimed task & attempt_id!
                 directives.push(EngineDirective::SpawnMember {
+                    directive_id: assign_id,
                     team_id,
                     captain_session_id,
                     member_name: member.name.clone(),
@@ -132,10 +152,12 @@ pub fn claim_task(
                     tool_filter: member.tool_filter.clone(),
                     task_id: Some(claimed_task.id.clone()),
                     attempt_id: Some(attempt_id),
+                    run_id: Some(run_id.clone()),
                     initial_prompt: prompt,
                 });
             } else {
                 directives.push(EngineDirective::WakeMember {
+                    directive_id: assign_id,
                     team_id,
                     captain_session_id,
                     member_name: member.name.clone(),
@@ -148,12 +170,15 @@ pub fn claim_task(
                     subagent_id: member.id.clone(),
                     task_id: Some(claimed_task.id.clone()),
                     attempt_id: Some(attempt_id),
+                    run_id: Some(run_id),
+                    delivery: Delivery::Assign,
                     message: prompt,
                 });
             }
         }
     }
 
+    team.note_bind_orders(&directives);
     Ok((claimed_task, directives))
 }
 
@@ -263,12 +288,79 @@ pub fn recover_stranded_tasks_filtered<S1: std::hash::BuildHasher, S2: std::hash
             continue;
         };
 
-        if !member.id.is_empty() && skip_subagents.contains(&member.id) {
+        let task_snapshot = team.find_task(&tid).cloned();
+        // t50/HANDOFF-PREVIOUS-SID: a live SID only protects the execution it actually bound.
+        // A handle left over from a previous task or attempt proves nothing about *this* one,
+        // and treating it as proof stranded the task forever when the original assign never
+        // reached the queue. Only a task+attempt+run+generation bind of that same SID counts.
+        let protected_by_task_scoped_bind = !member.id.is_empty()
+            && skip_subagents.contains(&member.id)
+            && task_snapshot.as_ref().is_some_and(|t| {
+                team.bind_evidence.iter().rev().any(|e| {
+                    e.member == assignee
+                        && e.subagent_id == member.id
+                        && e.generation == member.bind_generation
+                        && e.task_id.as_deref() == Some(tid.as_str())
+                        && e.attempt_id == t.attempt_id
+                        && e.run_id == t.run_id
+                })
+            });
+        if protected_by_task_scoped_bind {
             continue;
         }
 
-        let next_attempt = team.find_task(&tid).and_then(|t| t.attempt).unwrap_or(0) + 1;
-        let new_attempt_id = gen_token("att-rec", u64::from(next_attempt));
+        // t48/RECOVER-FALSE-SUCCESS: recovery is idempotent for the same stranded attempt.
+        // While an order already issued for this task+attempt still has no bind evidence, it
+        // is re-emitted with its *original* directive/attempt/run instead of minting a new
+        // generation on every pass. A second pass used to fabricate new ids, so a child that
+        // was already launching could be stranded under the old SID or double-launched.
+        let existing_order = task_snapshot.as_ref().and_then(|t| {
+            let attempt = t.attempt_id.as_deref()?;
+            // Only a launch that never bound is retried with the same execution identity. Once
+            // a bind exists, that attempt lived and died: relaunching it as a new attempt is
+            // the honest recovery (and keeps the terminal/CAS of the dead child separate).
+            if team.bind_evidence.iter().any(|e| {
+                e.task_id.as_deref() == Some(tid.as_str())
+                    && e.attempt_id.as_deref() == Some(attempt)
+            }) {
+                return None;
+            }
+            team.bind_orders
+                .values()
+                .find(|o| {
+                    o.member == assignee
+                        && o.task_id.as_deref() == Some(tid.as_str())
+                        && o.attempt_id.as_deref() == Some(attempt)
+                        && !team
+                            .bind_evidence
+                            .iter()
+                            .any(|e| e.directive_id.as_deref() == Some(o.directive_id.as_str()))
+                })
+                .cloned()
+        });
+        let reuse = existing_order.is_some();
+        let next_attempt = task_snapshot.as_ref().and_then(|t| t.attempt).unwrap_or(0) + 1;
+        let new_attempt_id = if reuse {
+            existing_order
+                .as_ref()
+                .and_then(|o| o.attempt_id.clone())
+                .or_else(|| task_snapshot.as_ref().and_then(|t| t.attempt_id.clone()))
+                .unwrap_or_else(|| gen_token("att-rec", u64::from(next_attempt)))
+        } else {
+            gen_token("att-rec", u64::from(next_attempt))
+        };
+        let new_run_id = if reuse {
+            existing_order
+                .as_ref()
+                .and_then(|o| o.run_id.clone())
+                .or_else(|| task_snapshot.as_ref().and_then(|t| t.run_id.clone()))
+                .unwrap_or_else(gen_uuid_v4)
+        } else {
+            gen_uuid_v4()
+        };
+        // A queue item has its own sequence number. Retry the unbound effect, not a
+        // new execution; only a genuinely new attempt gets a new directive id.
+        let directive_id = existing_order.map_or_else(new_directive_id, |order| order.directive_id);
 
         let team_id = team.id.clone();
         let captain_session_id = team.captain_session_id.clone();
@@ -276,17 +368,25 @@ pub fn recover_stranded_tasks_filtered<S1: std::hash::BuildHasher, S2: std::hash
             m.status = MemberStatus::Working;
             m.spawn_error = None;
         }
+        team.runs.insert(tid.clone(), new_run_id.clone());
         if let Some(task) = team.find_task_mut(&tid) {
-            task.attempt = Some(next_attempt);
+            if !reuse {
+                task.attempt = Some(next_attempt);
+            }
             task.attempt_id = Some(new_attempt_id.clone());
-            // Reset active_since without adding downtime to work_duration_ms.
-            task.active_since = Some(now);
+            task.run_id = Some(new_run_id.clone());
+            // Reset active_since without adding downtime to work_duration_ms. A re-emitted
+            // order keeps the original timestamp so recovery is not delayed by its own retry.
+            if !reuse {
+                task.active_since = Some(now);
+            }
             task.updated_at = now;
             let snapshot = task.clone();
             let prompt = build_task_dispatch_prompt(team, &snapshot, &new_attempt_id);
             let recovery_prompt = format!("[Cold recovery retry]\n{prompt}");
             if member.id.is_empty() {
                 directives.push(EngineDirective::SpawnMember {
+                    directive_id: directive_id.clone(),
                     team_id,
                     captain_session_id,
                     member_name: assignee,
@@ -299,9 +399,11 @@ pub fn recover_stranded_tasks_filtered<S1: std::hash::BuildHasher, S2: std::hash
                     initial_prompt: recovery_prompt,
                     task_id: Some(tid),
                     attempt_id: Some(new_attempt_id),
+                    run_id: Some(new_run_id),
                 });
             } else {
                 directives.push(EngineDirective::WakeMember {
+                    directive_id: directive_id.clone(),
                     team_id,
                     captain_session_id,
                     member_name: assignee,
@@ -314,6 +416,8 @@ pub fn recover_stranded_tasks_filtered<S1: std::hash::BuildHasher, S2: std::hash
                     subagent_id: member.id,
                     task_id: Some(tid),
                     attempt_id: Some(new_attempt_id),
+                    run_id: Some(new_run_id),
+                    delivery: Delivery::Assign,
                     message: recovery_prompt,
                 });
             }
@@ -337,6 +441,8 @@ pub fn recover_stranded_tasks_filtered<S1: std::hash::BuildHasher, S2: std::hash
     let sched = schedule_ready_tasks(team);
     directives.extend(sched.directives);
 
+    // Recovery orders also produce bind callbacks: register them before persisting (t28/B1).
+    team.note_bind_orders(&directives);
     directives
 }
 

@@ -11,6 +11,7 @@ pub mod operations;
 pub mod policies;
 pub mod quality_gates;
 pub mod scheduler;
+pub mod scopes;
 pub mod snapshot;
 pub mod store;
 pub mod types;
@@ -19,7 +20,7 @@ pub use error::{Result, TeamsError};
 pub use operations::TeamEngine;
 pub use policies::TeamsConfig;
 pub use snapshot::{collect_workspace_activity, TeamSnapshot, WorkspaceActivityPayload};
-pub use store::TeamStore;
+pub use store::{lock_store_root, StoreLock, TeamStore};
 pub use types::{
     EngineDirective, MemberStatus, PlanReviewState, TaskKind, TaskStatus, TeamMember, TeamMessage,
     TeamPhase, TeamState, TeamTask, CAPTAIN_TOOL_NAMES, MEMBER_TOOL_NAMES, TEAM_TOOL_NAMES,
@@ -38,6 +39,8 @@ mod tests {
         CheckOutcome, CommandResult, FindingSeverity, ReviewFinding, ReviewVerdict,
     };
     use tempfile::TempDir;
+
+    include!("core40.rs");
 
     fn make_engine() -> (TempDir, TeamEngine) {
         let dir = TempDir::new().expect("tempdir");
@@ -112,6 +115,7 @@ mod tests {
                         kind: None,
                         objective: None,
                         in_scope: None,
+                        write_scopes: None,
                         out_of_scope: None,
                         acceptance: None,
                         verify: None,
@@ -127,6 +131,7 @@ mod tests {
                         kind: None,
                         objective: None,
                         in_scope: None,
+                        write_scopes: None,
                         out_of_scope: None,
                         acceptance: None,
                         verify: None,
@@ -142,6 +147,7 @@ mod tests {
                         kind: None,
                         objective: None,
                         in_scope: None,
+                        write_scopes: None,
                         out_of_scope: None,
                         acceptance: None,
                         verify: None,
@@ -369,6 +375,7 @@ mod tests {
 
         // Implementation task requires inScope & verify
         let bad_impl = engine.create_task(CreateTaskInput {
+            write_scopes: None,
             team_id: "qg-team".to_string(),
             subject: "Impl auth".to_string(),
             description: None,
@@ -395,6 +402,7 @@ mod tests {
         // Valid implementation task
         let t1 = engine
             .create_task(CreateTaskInput {
+                write_scopes: None,
                 team_id: "qg-team".to_string(),
                 subject: "Impl auth".to_string(),
                 description: None,
@@ -466,6 +474,7 @@ mod tests {
         // Create review task t2
         let t2 = engine
             .create_task(CreateTaskInput {
+                write_scopes: None,
                 team_id: "qg-team".to_string(),
                 subject: "Review auth".to_string(),
                 description: None,
@@ -587,14 +596,12 @@ mod tests {
             })
             .expect("add bob");
         engine
-            .bind_member_session("ops-team", "alice", "sub-alice", None)
-            .expect("bind alice");
-        engine
             .bind_member_session("ops-team", "bob", "sub-bob", None)
             .expect("bind bob");
 
         engine
             .create_task(CreateTaskInput {
+                write_scopes: None,
                 team_id: "ops-team".to_string(),
                 subject: "Deploy pipeline".to_string(),
                 description: None,
@@ -615,9 +622,36 @@ mod tests {
             })
             .expect("t1");
 
+        // t44/HANDOFF-PREVIOUS-SID: a handoff needs a task-scoped bind proof of the current
+        // attempt, so bind the freshly claimed task through the order the daemon issued for it.
+        let t1_order = engine
+            .store()
+            .load_team("ops-team")
+            .expect("load")
+            .bind_orders
+            .values()
+            .find(|o| o.member == "alice" && o.task_id.as_deref() == Some("t1"))
+            .expect("spawn order with t1")
+            .clone();
+        engine
+            .bind_member_run_with_directive(
+                "ops-team",
+                "alice",
+                "sub-alice",
+                t1_order.run_id.as_deref(),
+                Some("cap-ops"),
+                Some("t1"),
+                t1_order.attempt_id.as_deref(),
+                Some(&t1_order.directive_id),
+                None,
+                None,
+            )
+            .expect("bind alice for t1");
+
         // Amend task records revision
         let amended = engine
             .amend_task(AmendTaskInput {
+                write_scopes: None,
                 team_id: "ops-team".to_string(),
                 task_id: "t1".to_string(),
                 reason: "clarify target".to_string(),
@@ -651,6 +685,32 @@ mod tests {
             .expect("reassign");
         assert_eq!(
             reassigned.team.find_task("t1").unwrap().assignee.as_deref(),
+            Some("alice")
+        );
+        // t40/HANDOFF-PRE-BIND: the owner still has a live SID, so the handoff must carry the
+        // cancel that the bridge has to confirm before B is launched.
+        assert!(matches!(
+            reassigned.directives.as_slice(),
+            [EngineDirective::CancelMember { member_name, .. }] if member_name == "alice"
+        ));
+        let proof = reassigned
+            .team
+            .bind_evidence
+            .iter()
+            .rev()
+            .find(|e| e.member == "alice" && e.task_id.as_deref() == Some("t1"))
+            .expect("task-scoped proof of alice")
+            .clone();
+        assert_eq!(
+            reassigned.team.handoff_cancellations(),
+            reassigned.directives
+        );
+        assert_eq!(reassigned.directives.len(), 1);
+        let closed = engine
+            .confirm_terminal("ops-team", "cap-ops", proof, "cancelled")
+            .unwrap();
+        assert_eq!(
+            closed.team.find_task("t1").unwrap().assignee.as_deref(),
             Some("bob")
         );
 
@@ -662,6 +722,7 @@ mod tests {
         // Halt rejects normal create_task, requires explicit resume
         engine.halt_team("ops-team", Some("pause")).expect("halt");
         let blocked = engine.create_task(CreateTaskInput {
+            write_scopes: None,
             team_id: "ops-team".to_string(),
             subject: "Should fail".to_string(),
             description: None,
@@ -690,7 +751,10 @@ mod tests {
     #[test]
     fn halt_update_member_resume_preserves_pending_tasks() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let engine = TeamEngine::new(TeamStore::for_workspace(dir.path(), None), TeamsConfig::default());
+        let engine = TeamEngine::new(
+            TeamStore::for_workspace(dir.path(), None),
+            TeamsConfig::default(),
+        );
         let created = engine
             .create_team(CreateTeamInput {
                 name: "Pause Team".into(),
@@ -719,6 +783,7 @@ mod tests {
                     kind: None,
                     objective: None,
                     in_scope: None,
+                    write_scopes: None,
                     out_of_scope: None,
                     acceptance: None,
                     verify: None,
@@ -761,7 +826,10 @@ mod tests {
     #[test]
     fn cold_recovery_handles_empty_member_id_and_spawn_error_rollback() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let engine = TeamEngine::new(TeamStore::for_workspace(dir.path(), None), TeamsConfig::default());
+        let engine = TeamEngine::new(
+            TeamStore::for_workspace(dir.path(), None),
+            TeamsConfig::default(),
+        );
         let created = engine
             .create_team(CreateTeamInput {
                 name: "Rec Team".into(),
@@ -790,6 +858,7 @@ mod tests {
                     kind: None,
                     objective: None,
                     in_scope: None,
+                    write_scopes: None,
                     out_of_scope: None,
                     acceptance: None,
                     verify: None,
@@ -849,7 +918,10 @@ mod tests {
     #[test]
     fn update_task_rejects_pending_staged_halted_and_missing_attempt() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let engine = TeamEngine::new(TeamStore::for_workspace(dir.path(), None), TeamsConfig::default());
+        let engine = TeamEngine::new(
+            TeamStore::for_workspace(dir.path(), None),
+            TeamsConfig::default(),
+        );
         let staged = engine
             .create_team(CreateTeamInput {
                 name: "Guard Team".into(),
@@ -878,6 +950,7 @@ mod tests {
                     kind: None,
                     objective: None,
                     in_scope: None,
+                    write_scopes: None,
                     out_of_scope: None,
                     acceptance: None,
                     verify: None,
@@ -930,7 +1003,10 @@ mod tests {
     #[test]
     fn review_limit_escalation_and_deadlock_wake_captain() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let engine = TeamEngine::new(TeamStore::for_workspace(dir.path(), None), TeamsConfig::default());
+        let engine = TeamEngine::new(
+            TeamStore::for_workspace(dir.path(), None),
+            TeamsConfig::default(),
+        );
         let created = engine
             .create_team(CreateTeamInput {
                 name: "Escalate Team".into(),
@@ -971,6 +1047,7 @@ mod tests {
                         kind: Some(TaskKind::Review),
                         objective: Some("Audit".into()),
                         in_scope: None,
+                        write_scopes: None,
                         out_of_scope: None,
                         acceptance: Some(vec!["clean".into()]),
                         verify: None,
@@ -986,6 +1063,7 @@ mod tests {
                         kind: Some(TaskKind::Integration),
                         objective: Some("Consolidate final delivery".into()),
                         in_scope: None,
+                        write_scopes: None,
                         out_of_scope: None,
                         acceptance: Some(vec!["all verified".into()]),
                         verify: None,
@@ -1040,7 +1118,11 @@ mod tests {
             _ => None,
         });
         assert!(
-            wake_msg.as_deref().unwrap_or("").to_lowercase().contains("escalat"),
+            wake_msg
+                .as_deref()
+                .unwrap_or("")
+                .to_lowercase()
+                .contains("escalat"),
             "expected escalation WakeCaptain directive, got {:?}",
             failed.directives
         );

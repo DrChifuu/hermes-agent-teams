@@ -7,16 +7,84 @@ use crate::quality_gates::{
     validate_task_creation_contract, QualityUpdateCheck,
 };
 use crate::scheduler::{claim_task, schedule_ready_tasks};
+use crate::scopes::{
+    conflicting_active_tasks, normalize_optional_write_scopes, normalize_write_scopes,
+    validate_objective, validate_scopes_under_workspace,
+};
 use crate::store::TeamStore;
 use crate::types::{
-    gen_token, now_ms, sanitize_id, AcceptanceResult, CommandResult, EngineDirective, MemberStatus,
-    PlanReviewState, ReviewFinding, ReviewPolicy, ReviewVerdict, TaskKind, TaskPlanningMode,
-    TaskRevision, TaskStatus, TeamMember, TeamMessage, TeamPhase, TeamProfileSnapshot, TeamState,
-    TeamTask,
+    gen_token, new_directive_id, now_ms, sanitize_id, AcceptanceResult, CommandResult, Delivery,
+    EngineDirective, MemberStatus, PlanReviewState, ReviewFinding, ReviewPolicy, ReviewVerdict,
+    TaskKind, TaskPlanningMode, TaskRevision, TaskStatus, TeamMember, TeamMessage, TeamPhase,
+    TeamProfileSnapshot, TeamState, TeamTask,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::Path;
+
+/// Bounded history of accepted bind proofs per team (t24/B1). Only reconciled proofs age
+/// out; proofs that still back a live execution, a pending handoff or a late terminal are
+/// never discarded (t40/BIND-PROOF-EVICTION).
+const MAX_BIND_EVIDENCE: usize = 64;
+
+/// Drop only *reconciled* bind proofs when a team accumulates more than the history cap.
+///
+/// Live authority is happily allowed to exceed the cap: a proof is required to cancel an
+/// owner for a handoff (`handoff_cancellations`), to confirm its terminal
+/// (`confirm_terminal`) and to wake it for recovery, so evicting it would strand the
+/// execution behind a member that can no longer be observed.
+pub(super) fn prune_bind_evidence(team: &mut TeamState) {
+    if team.bind_evidence.len() <= MAX_BIND_EVIDENCE {
+        return;
+    }
+    let latest_per_member: Vec<usize> = team
+        .members
+        .iter()
+        // A removed member no longer executes anything: keeping its last proof only makes
+        // the soft cap drift upwards (t44/BIND-RETENTION).
+        .filter(|m| m.status != MemberStatus::Removed)
+        .filter_map(|m| team.bind_evidence.iter().rposition(|e| e.member == m.name))
+        .collect();
+    let mut keep = vec![false; team.bind_evidence.len()];
+    for (i, e) in team.bind_evidence.iter().enumerate() {
+        keep[i] = latest_per_member.contains(&i)
+            // Current binding of a member (SID + generation), even while Idle/revoked.
+            // A Removed member is excluded here too (t48/BIND-RETENTION): it keeps its last
+            // SID but no longer executes anything, so that stale proof must not pin history
+            // above the cap.
+            || team.members.iter().any(|m| {
+                m.status != MemberStatus::Removed
+                    && m.name == e.member
+                    && m.bind_generation == e.generation
+                    && (m.id == e.subagent_id
+                        || (m.id.is_empty()
+                            && m.revoked_subagent_id.as_deref() == Some(e.subagent_id.as_str())))
+            })
+            // Execution still owned by a task: needed for handoff cancel and terminal CAS.
+            || team.tasks.iter().any(|t| {
+                t.assignee.as_deref() == Some(e.member.as_str())
+                    && t.status.is_active()
+                    && (e.task_id.is_none()
+                        || (e.task_id.as_ref() == Some(&t.id)
+                            && e.attempt_id == t.attempt_id
+                            && e.run_id == t.run_id))
+            });
+    }
+    let mut excess = team.bind_evidence.len().saturating_sub(MAX_BIND_EVIDENCE);
+    let mut seen = 0usize;
+    // `retain` visits in order, so the predicate sees the *original* index and removing one
+    // element never shifts the marks of the rest (the old `remove(index)` loop did).
+    team.bind_evidence.retain(|_| {
+        let original = seen;
+        seen += 1;
+        if excess > 0 && !keep.get(original).copied().unwrap_or(false) {
+            excess -= 1;
+            false
+        } else {
+            true
+        }
+    });
+}
 
 /// Standard result envelope returned by all 14 Agent Teams operations.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -68,6 +136,9 @@ pub struct PlanTaskInput {
     pub objective: Option<String>,
     #[serde(default)]
     pub in_scope: Option<Vec<String>>,
+    /// Concrete workspace-relative write paths carried from plan -> draft -> edit_plan.
+    #[serde(default)]
+    pub write_scopes: Option<Vec<String>>,
     #[serde(default)]
     pub out_of_scope: Option<Vec<String>>,
     #[serde(default)]
@@ -182,6 +253,9 @@ pub struct UpdateMemberInput {
 pub struct CreateTaskInput {
     pub team_id: String,
     pub subject: String,
+    /// Concrete workspace-relative write paths (optional; `None` = not declared).
+    #[serde(default)]
+    pub write_scopes: Option<Vec<String>>,
     #[serde(default)]
     pub description: Option<String>,
     #[serde(default)]
@@ -245,6 +319,9 @@ pub struct AmendTaskInput {
     pub team_id: String,
     pub task_id: String,
     pub reason: String,
+    /// Concrete workspace-relative write paths (optional; `None` = leave unchanged).
+    #[serde(default)]
+    pub write_scopes: Option<Vec<String>>,
     #[serde(default)]
     pub objective: Option<String>,
     #[serde(default)]
@@ -300,6 +377,37 @@ impl TeamEngine {
 
     pub fn config(&self) -> &TeamsConfig {
         &self.config
+    }
+
+    /// Persist a mutation together with every effect it produced (t50).
+    ///
+    /// The outbox entry is written **in the same `team.json`** as the state change, before any
+    /// queue write. That is what makes a failed enqueue recoverable: the effect exists on disk
+    /// with a stable id, so `/recover` re-emits exactly it (dedup by id) instead of guessing a
+    /// new order from task state — which used to be impossible once the member kept a SID from
+    /// an earlier execution (t49/HANDOFF-PREVIOUS-SID) or once the team was halted
+    /// (t49/REVOCATION-OUTBOX).
+    fn save_with_effects(
+        &self,
+        team: &mut TeamState,
+        directives: &[EngineDirective],
+    ) -> Result<()> {
+        for directive in directives {
+            team.record_effect(directive);
+        }
+        self.store.save_team(team)
+    }
+
+    /// Reject declared scopes that resolve outside the workspace through a link (t21/SCOPES).
+    fn validate_team_scopes(&self, team: &TeamState) -> Result<()> {
+        if let Some(ws) = self.store.workspace_root() {
+            for task in &team.tasks {
+                if let Some(scopes) = task.write_scopes.as_deref() {
+                    validate_scopes_under_workspace(ws, scopes)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// 1. `agent_teams_create`: create a staged (default) or running team for a captain session.
@@ -379,6 +487,7 @@ impl TeamEngine {
                         kind: t.kind,
                         objective: t.objective.clone(),
                         in_scope: t.in_scope.clone(),
+                        write_scopes: None,
                         out_of_scope: t.out_of_scope.clone(),
                         acceptance: t.acceptance.clone(),
                         verify: t.verify.clone(),
@@ -402,6 +511,7 @@ impl TeamEngine {
             members: Vec::new(),
             tasks: Vec::new(),
             task_seq: 0,
+            runs: BTreeMap::new(),
             phase: Some(if automatic {
                 TeamPhase::Running
             } else {
@@ -426,6 +536,12 @@ impl TeamEngine {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(ToString::to_string),
+            bind_evidence: Vec::new(),
+            terminal_evidence: Vec::new(),
+            pending_handoffs: BTreeMap::new(),
+            bind_orders: BTreeMap::new(),
+            effect_outbox: Vec::new(),
+            continuations: BTreeMap::new(),
         };
 
         self.apply_plan_members(
@@ -436,18 +552,19 @@ impl TeamEngine {
             input.captain_reasoning_effort.as_deref(),
         )?;
         Self::apply_plan_tasks(&mut team, seed_tasks)?;
+        self.validate_team_scopes(&team)?;
 
         let mut directives = Vec::new();
         if automatic {
             if team.tasks.is_empty() {
-                directives.extend(build_spawn_directives(&team));
+                directives.extend(build_spawn_directives(&mut team));
             } else {
                 let sched = schedule_ready_tasks(&mut team);
                 directives.extend(sched.directives);
             }
         }
 
-        self.store.save_team(&team)?;
+        self.save_with_effects(&mut team, &directives)?;
 
         let summary = if automatic {
             format!(
@@ -592,6 +709,7 @@ impl TeamEngine {
             team.tasks.clear();
             team.task_seq = 0;
             Self::apply_plan_tasks(&mut team, tasks)?;
+            self.validate_team_scopes(&team)?;
         }
         team.plan_review_state = Some(PlanReviewState::AwaitingReview);
         self.store.save_team(&team)?;
@@ -621,6 +739,7 @@ impl TeamEngine {
         self.store.save_team(&team)?;
 
         let directives = vec![EngineDirective::WakeCaptain {
+            directive_id: new_directive_id(),
             team_id: team.id.clone(),
             captain_session_id: team.captain_session_id.clone(),
             message: format!(
@@ -655,9 +774,10 @@ impl TeamEngine {
         let sched = schedule_ready_tasks(&mut team);
         let mut directives = sched.directives;
         if team.tasks.is_empty() {
-            directives.extend(build_spawn_directives(&team));
+            directives.extend(build_spawn_directives(&mut team));
         }
         directives.push(EngineDirective::WakeCaptain {
+            directive_id: new_directive_id(),
             team_id: team.id.clone(),
             captain_session_id: team.captain_session_id.clone(),
             message: format!(
@@ -669,7 +789,7 @@ impl TeamEngine {
             ),
         });
 
-        self.store.save_team(&team)?;
+        self.save_with_effects(&mut team, &directives)?;
 
         Ok(OperationOutput {
             summary: format!(
@@ -692,7 +812,28 @@ impl TeamEngine {
         subagent_id: &str,
         spawn_error: Option<String>,
     ) -> Result<OperationOutput> {
+        self.bind_member_session_with_evidence(team_id, member_name, subagent_id, spawn_error, None)
+    }
+
+    /// Bind implementation that can persist the durable proof of the accepted callback (t24/B1).
+    fn bind_member_session_with_evidence(
+        &self,
+        team_id: &str,
+        member_name: &str,
+        subagent_id: &str,
+        spawn_error: Option<String>,
+        evidence: Option<crate::types::BindEvidence>,
+    ) -> Result<OperationOutput> {
         let mut team = self.store.load_team(team_id)?;
+        if spawn_error.is_some()
+            && team.tasks.iter().any(|t| {
+                t.reassigning.unwrap_or(false) && t.assignee.as_deref() == Some(member_name)
+            })
+        {
+            return Err(TeamsError::InvalidInput(
+                "handoff requires terminal confirmation".into(),
+            ));
+        }
         let has_active_task = team
             .tasks
             .iter()
@@ -704,6 +845,22 @@ impl TeamEngine {
 
         if let Some(err) = spawn_error {
             let clean_sid = subagent_id.trim();
+            // A spawn error with no SID cannot be attributed to the live binding: it may belong
+            // to an older launch and must never release the task the member is working on
+            // (t21/B1). Ignore it instead of mutating.
+            if clean_sid.is_empty() && !member.id.is_empty() {
+                return Ok(OperationOutput {
+                    summary: format!(
+                        "Ignored unattributed spawn error for member '{member_name}' (no subagent id)."
+                    ),
+                    team,
+                    directives: Vec::new(),
+                    extra: BTreeMap::from([
+                        ("ignored".to_string(), serde_json::json!(true)),
+                        ("reason".to_string(), serde_json::json!("unattributed_spawn_error")),
+                    ]),
+                });
+            }
             // Ignore stale spawn_error from an obsolete subagent_id or a halted/removed member.
             if is_halted
                 || member.status == MemberStatus::Removed
@@ -740,16 +897,20 @@ impl TeamEngine {
             let released_note = if released_tasks.is_empty() {
                 String::new()
             } else {
-                format!(" Released tasks back to pending: {}.", released_tasks.join(", "))
+                format!(
+                    " Released tasks back to pending: {}.",
+                    released_tasks.join(", ")
+                )
             };
             directives.push(EngineDirective::WakeCaptain {
+                directive_id: new_directive_id(),
                 team_id: team_id_owned,
                 captain_session_id: captain_sid,
                 message: format!(
                     "[Spawn Error] Member '{member_name}' failed: {err}.{released_note}"
                 ),
             });
-            self.store.save_team(&team)?;
+            self.save_with_effects(&mut team, &directives)?;
             return Ok(OperationOutput {
                 summary: format!("Recorded spawn error for member '{member_name}'."),
                 team,
@@ -758,7 +919,16 @@ impl TeamEngine {
             });
         }
 
-        member.id = subagent_id.trim().to_string();
+        let new_sid = subagent_id.trim().to_string();
+        let previous_sid = (!member.id.is_empty()).then(|| member.id.clone());
+        member.revoked_subagent_id = None;
+        if member.id != new_sid {
+            // A rotation is a new generation; an idempotent rebind of the same SID is not
+            // (t28/B1). `previous_sid` is the CAS token the next callback must echo.
+            member.bind_generation = member.bind_generation.saturating_add(1);
+        }
+        let generation = member.bind_generation;
+        member.id = new_sid;
         member.spawn_error = None;
         member.status = if has_active_task {
             MemberStatus::Working
@@ -766,8 +936,26 @@ impl TeamEngine {
             MemberStatus::Idle
         };
 
-        let sched = schedule_ready_tasks(&mut team);
-        self.store.save_team(&team)?;
+        // Durable bind proof: kept after the member id rotates so a replayed callback can be
+        // compared against the directive that actually produced this execution (t24/B1).
+        if let Some(mut ev) = evidence {
+            ev.generation = generation;
+            if ev.previous_subagent_id.is_none() {
+                ev.previous_subagent_id = previous_sid;
+            }
+            team.effect_outbox
+                .retain(|d| Some(d.directive_id()) != ev.directive_id.as_deref());
+            team.bind_evidence.push(ev);
+            prune_bind_evidence(&mut team);
+        }
+
+        let mut sched = schedule_ready_tasks(&mut team);
+        sched.directives.extend(team.handoff_cancellations().into_iter().filter(|d| {
+            matches!(d, EngineDirective::CancelMember { member_name: name, .. } if name == member_name)
+        }));
+        // The late bind may unlock further work: those assigns are persisted with the bind, so
+        // an enqueue failure is retried instead of losing the dispatch (t50).
+        self.save_with_effects(&mut team, &sched.directives)?;
 
         Ok(OperationOutput {
             summary: format!(
@@ -778,6 +966,261 @@ impl TeamEngine {
             directives: sched.directives,
             extra: BTreeMap::new(),
         })
+    }
+
+    /// Fenced bind: register a subagent only when the callback tuple matches the persisted run.
+    ///
+    /// Contract §3: a callback without `runId`, with a superseded run, or from another
+    /// workspace/session **never mutates** state; it answers `ok:true, ignored:true` with a
+    /// reason. The only tolerated legacy case is the initial registration of a just-spawned
+    /// member that owns no active task yet (nothing to fence), because `SpawnMember` for a
+    /// task-less team carries `run_id: null`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn bind_member_run(
+        &self,
+        team_id: &str,
+        member_name: &str,
+        subagent_id: &str,
+        run_id: Option<&str>,
+        captain_session_id: Option<&str>,
+        task_id: Option<&str>,
+        attempt_id: Option<&str>,
+        spawn_error: Option<String>,
+    ) -> Result<OperationOutput> {
+        self.bind_member_run_with_directive(
+            team_id,
+            member_name,
+            subagent_id,
+            run_id,
+            captain_session_id,
+            task_id,
+            attempt_id,
+            None,
+            None,
+            spawn_error,
+        )
+    }
+
+    /// Directive-scoped bind: adds the replay fence (t24/B1) on top of [`Self::bind_member_run`].
+    ///
+    /// `directive_id` names the launch order the callback answers. Once a proof for that
+    /// directive is persisted, a second callback for the same directive never mutates state:
+    /// an identical tuple is an idempotent `already_bound`, anything else is a
+    /// `replayed_directive` (a reused order must not rebind a newer execution).
+    #[allow(clippy::too_many_arguments)]
+    pub fn bind_member_run_with_directive(
+        &self,
+        team_id: &str,
+        member_name: &str,
+        subagent_id: &str,
+        run_id: Option<&str>,
+        captain_session_id: Option<&str>,
+        task_id: Option<&str>,
+        attempt_id: Option<&str>,
+        directive_id: Option<&str>,
+        previous_subagent_id: Option<&str>,
+        spawn_error: Option<String>,
+    ) -> Result<OperationOutput> {
+        let team = self.store.load_team(team_id)?;
+        let run = run_id.map(str::trim).filter(|s| !s.is_empty());
+        let clean_sid = subagent_id.trim();
+        let did = directive_id.map(str::trim).filter(|s| !s.is_empty());
+        let clean_task = task_id.map(str::trim).filter(|s| !s.is_empty());
+        let clean_attempt = attempt_id.map(str::trim).filter(|s| !s.is_empty());
+
+        let ignored = |reason: &str| OperationOutput {
+            summary: format!("Ignored bind callback for member '{member_name}': {reason}."),
+            team: team.clone(),
+            directives: Vec::new(),
+            extra: BTreeMap::from([
+                ("ignored".to_string(), serde_json::json!(true)),
+                ("reason".to_string(), serde_json::json!(reason)),
+            ]),
+        };
+
+        if team.is_halted() {
+            return Ok(ignored("team_halted"));
+        }
+        if let Some(session) = captain_session_id.map(str::trim).filter(|s| !s.is_empty()) {
+            if session != team.captain_session_id {
+                return Ok(ignored("session_mismatch"));
+            }
+        }
+        let Some(member) = team.find_member(member_name) else {
+            return Ok(ignored("member_not_found"));
+        };
+        if member.status == MemberStatus::Removed {
+            return Ok(ignored("member_removed"));
+        }
+        // Replay CAS (t24/B1): an order that already produced a bind proof cannot bind again.
+        // Identical retransmission is an idempotent no-op; a different tuple for the same
+        // directive is a replay and never touches the live execution.
+        if let Some(did_value) = did {
+            if let Some(prev) = team
+                .bind_evidence
+                .iter()
+                .find(|e| e.directive_id.as_deref() == Some(did_value))
+            {
+                let same = prev.subagent_id == clean_sid
+                    && prev.task_id.as_deref() == clean_task
+                    && prev.attempt_id.as_deref() == clean_attempt
+                    && prev.run_id.as_deref() == run;
+                return Ok(ignored(if same {
+                    "already_bound"
+                } else {
+                    "replayed_directive"
+                }));
+            }
+            // A directive-scoped callback must name the whole execution: session, task,
+            // attempt and (unless it reports a spawn failure) the subagent id.
+            let claims_execution = run.is_some() || clean_task.is_some() || clean_attempt.is_some();
+            if claims_execution
+                && (captain_session_id
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .is_none()
+                    || clean_task.is_none()
+                    || clean_attempt.is_none()
+                    || (spawn_error.is_none() && clean_sid.is_empty()))
+            {
+                return Ok(ignored("incomplete_tuple"));
+            }
+        }
+        let active_task = team.tasks.iter().find(|t| {
+            t.assignee.as_deref() == Some(member_name)
+                && t.status.is_active()
+                && !t.run_id.as_deref().unwrap_or("").is_empty()
+        });
+
+        // A callback without `runId` can only *register* an unbound member: once the member
+        // carries a live SID (or an active execution) the callback cannot name what it
+        // rebinds, so it never mutates (t21/B1).
+        let bound_sid = team
+            .find_member(member_name)
+            .map(|m| !m.id.trim().is_empty())
+            .unwrap_or(false);
+        let Some(run) = run else {
+            if bound_sid || active_task.is_some() {
+                return Ok(ignored("missing_run_id"));
+            }
+            if did.is_some() {
+                // If the callback names an order, it must be the real spawn order. The bare
+                // legacy registration (no run, no order, member unbound) stays readable so
+                // old clients keep working (RT-08); it can never rotate a live SID.
+                let issued_spawn = did
+                    .and_then(|id| team.bind_orders.get(id))
+                    .is_some_and(|o| {
+                        o.kind == "spawn_member"
+                            && o.member == member_name
+                            && o.run_id.is_none()
+                            && o.task_id.is_none()
+                    });
+                if !issued_spawn {
+                    return Ok(ignored("missing_run_id"));
+                }
+            }
+            return self.bind_member_session_with_evidence(
+                team_id,
+                member_name,
+                clean_sid,
+                spawn_error,
+                (!clean_sid.is_empty()).then(|| crate::types::BindEvidence {
+                    directive_id: did.map(ToString::to_string),
+                    run_id: None,
+                    task_id: None,
+                    attempt_id: None,
+                    subagent_id: clean_sid.to_string(),
+                    member: member_name.to_string(),
+                    bound_at: now_ms(),
+                    generation: 0,
+                    previous_subagent_id: None,
+                }),
+            );
+        };
+
+        // The tuple must name the *active* execution: runId alone is not enough because a
+        // historical task of the same run would otherwise be accepted (t21/B1).
+        let (Some(tid), Some(aid)) = (clean_task, clean_attempt) else {
+            return Ok(ignored("incomplete_tuple"));
+        };
+        let Some(task) = team.find_task(tid) else {
+            return Ok(ignored("unknown_task"));
+        };
+        if task.assignee.as_deref() != Some(member_name) {
+            return Ok(ignored("task_not_owned"));
+        }
+        if !task.status.is_active() {
+            return Ok(ignored("stale_run"));
+        }
+        if task.run_id.as_deref() != Some(run) {
+            return Ok(ignored("stale_run"));
+        }
+        if task.attempt_id.as_deref() != Some(aid) {
+            return Ok(ignored("stale_attempt"));
+        }
+
+        // Validate the callback against an order this daemon really issued for this exact
+        // execution (t28/B1). A new `directiveId` invented by the caller, or one issued for
+        // another member/tuple, never mutates state.
+        let order = did.and_then(|id| team.bind_orders.get(id));
+        if let Some(value) = did {
+            let Some(order) = order else {
+                return Ok(ignored("unissued_directive"));
+            };
+            if order.member != member_name {
+                return Ok(ignored("directive_member_mismatch"));
+            }
+            if order.run_id.as_deref() != Some(run)
+                || order.task_id.as_deref() != clean_task
+                || order.attempt_id.as_deref() != clean_attempt
+            {
+                return Ok(ignored("directive_tuple_mismatch"));
+            }
+            debug_assert_eq!(order.directive_id, value);
+        }
+
+        // A new turn of the *current* run rotates `member.id` to a new subagent id. That is a
+        // legitimate rebind only when the callback proves it observed the live SID: the CAS
+        // token must equal `member.id` **and** the order must have been issued against it.
+        // Run/task/attempt alone no longer authorize a rotation (they always matched, t27/B1).
+        let prev_sid = previous_subagent_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if prev_sid.is_some()
+            && (prev_sid != Some(member.id.as_str())
+                || order.and_then(|o| o.previous_subagent_id.as_deref()) != prev_sid)
+        {
+            return Ok(ignored("stale_subagent"));
+        }
+        if !clean_sid.is_empty() && !member.id.is_empty() && member.id != clean_sid {
+            let cas_ok = prev_sid == Some(member.id.as_str());
+            let order_ok = order
+                .is_some_and(|o| o.previous_subagent_id.as_deref() == Some(member.id.as_str()));
+            if !cas_ok || !order_ok {
+                return Ok(ignored("stale_subagent"));
+            }
+        }
+
+        // Durable bind proof for this execution (t24/B1); a failed launch proves nothing and
+        // is not recorded as an accepted bind.
+        let evidence = spawn_error.is_none().then(|| crate::types::BindEvidence {
+            directive_id: did.map(ToString::to_string),
+            run_id: Some(run.to_string()),
+            task_id: Some(tid.to_string()),
+            attempt_id: Some(aid.to_string()),
+            subagent_id: clean_sid.to_string(),
+            member: member_name.to_string(),
+            bound_at: now_ms(),
+            generation: 0,
+            previous_subagent_id: prev_sid.map(ToString::to_string),
+        });
+        self.bind_member_session_with_evidence(
+            team_id,
+            member_name,
+            clean_sid,
+            spawn_error,
+            evidence,
+        )
     }
 
     /// 4. `agent_teams_add_member`: add a member (placeholder if staged, spawned immediately if running).
@@ -830,7 +1273,7 @@ impl TeamEngine {
             schedule_ready_tasks(&mut team).directives
         };
 
-        self.store.save_team(&team)?;
+        self.save_with_effects(&mut team, &directives)?;
 
         Ok(OperationOutput {
             summary: format!("Added member '{}' to team '{}'.", member.name, team.id),
@@ -843,6 +1286,17 @@ impl TeamEngine {
     /// 5. `agent_teams_remove_member`: safely remove a member, revoke active attempts, reclaim tasks, reschedule.
     pub fn remove_member(&self, team_id: &str, member_name: &str) -> Result<OperationOutput> {
         let mut team = self.store.load_team(team_id)?;
+        if team
+            .tasks
+            .iter()
+            .any(|t| t.reassigning.unwrap_or(false) && t.assignee.as_deref() == Some(member_name))
+            || team
+                .pending_handoffs
+                .values()
+                .any(|name| name == member_name)
+        {
+            return Err(TeamsError::InvalidInput("handoff pending".into()));
+        }
         let member = team
             .find_member_mut(member_name)
             .ok_or_else(|| TeamsError::MemberNotFound(member_name.to_string()))?;
@@ -872,6 +1326,7 @@ impl TeamEngine {
         let mut directives = Vec::new();
         if !subagent_id.is_empty() {
             directives.push(EngineDirective::CancelMember {
+                directive_id: new_directive_id(),
                 team_id: team.id.clone(),
                 captain_session_id: team.captain_session_id.clone(),
                 member_name: member_name.to_string(),
@@ -882,7 +1337,7 @@ impl TeamEngine {
 
         let sched = schedule_ready_tasks(&mut team);
         directives.extend(sched.directives);
-        self.store.save_team(&team)?;
+        self.save_with_effects(&mut team, &directives)?;
 
         Ok(OperationOutput {
             summary: format!(
@@ -932,6 +1387,21 @@ impl TeamEngine {
         let task_id = format!("t{}", team.task_seq);
         validate_dependencies(&team.tasks, &task_id, &input.dependencies)?;
 
+        // Write scopes: concrete, normalized, in-workspace; conflicts resolved by segments.
+        let write_scopes = normalize_optional_write_scopes(input.write_scopes)?;
+        if let (Some(ws), Some(scopes)) = (self.store.workspace_root(), write_scopes.as_deref()) {
+            validate_scopes_under_workspace(ws, scopes)?;
+        }
+        validate_objective(&task_id, input.objective.as_deref())?;
+        if let Some(scopes) = write_scopes.as_deref() {
+            let conflicts = conflicting_active_tasks(&team.tasks, &task_id, scopes);
+            if !conflicts.is_empty() {
+                return Err(TeamsError::InvalidInput(format!(
+                    "task '{task_id}' writeScopes {scopes:?} overlap active write leases {conflicts:?}"
+                )));
+            }
+        }
+
         let now = now_ms();
         let task = TeamTask {
             profile_seed_id: None,
@@ -957,6 +1427,8 @@ impl TeamEngine {
             findings: None,
             objective: input.objective,
             in_scope: input.in_scope,
+            write_scopes,
+            run_id: None,
             out_of_scope: input.out_of_scope,
             acceptance: input.acceptance,
             verify: input.verify,
@@ -989,7 +1461,9 @@ impl TeamEngine {
         team.tasks.push(task);
 
         let sched = schedule_ready_tasks(&mut team);
-        self.store.save_team(&team)?;
+        // The assign this task produced is part of the mutation: persist it before the caller
+        // touches the queue, so a failed enqueue is retried from the outbox (t50).
+        self.save_with_effects(&mut team, &sched.directives)?;
 
         let mut extra = BTreeMap::new();
         extra.insert("taskId".to_string(), serde_json::json!(task_id));
@@ -1002,8 +1476,201 @@ impl TeamEngine {
         })
     }
 
-    /// 7. `agent_teams_reassign_task`: atomically revoke old attempt, cancel old worker, and reassign (or captain takeover).
+    /// Accept an exit only for the latest bound generation of the current attempt.
+    pub fn confirm_terminal(
+        &self,
+        team_id: &str,
+        session: &str,
+        binding: crate::types::BindEvidence,
+        error: &str,
+    ) -> Result<OperationOutput> {
+        let mut team = self.store.load_team(team_id)?;
+        let ignored = |reason: &str| OperationOutput {
+            summary: reason.to_string(),
+            team: team.clone(),
+            directives: vec![],
+            extra: BTreeMap::from([
+                ("ignored".into(), serde_json::json!(true)),
+                ("reason".into(), serde_json::json!(reason)),
+            ]),
+        };
+        let Some(member) = team.find_member(&binding.member) else {
+            return Ok(ignored("unknown_member"));
+        };
+        let idle =
+            binding.task_id.is_none() && binding.run_id.is_none() && binding.attempt_id.is_none();
+        let tid = binding.task_id.as_deref().unwrap_or_default();
+        let matches = |e: &crate::types::BindEvidence| {
+            e.member == binding.member
+                && e.subagent_id == binding.subagent_id
+                && e.generation == member.bind_generation
+                && e.directive_id == binding.directive_id
+                && e.task_id == binding.task_id
+                && e.run_id == binding.run_id
+                && e.attempt_id == binding.attempt_id
+        };
+        if session != team.captain_session_id
+            || team.is_halted()
+            || member.status == MemberStatus::Removed
+            || error.trim().is_empty()
+            || binding.subagent_id.trim().is_empty()
+            || binding
+                .directive_id
+                .as_deref()
+                .is_none_or(|s| s.trim().is_empty())
+            || (!idle
+                && [&binding.task_id, &binding.attempt_id, &binding.run_id]
+                    .iter()
+                    .any(|v| v.as_deref().is_none_or(|s| s.trim().is_empty())))
+        {
+            return Ok(ignored("invalid_terminal"));
+        }
+        if team
+            .terminal_evidence
+            .iter()
+            .any(|e| matches(&e.binding) && e.spawn_error == error)
+        {
+            let mut ack = ignored("already_terminal");
+            ack.extra
+                .insert("terminalApplied".into(), serde_json::json!(true));
+            // t48/REVOCATION-OUTBOX: the first pass persisted its effects (including B's
+            // assign) before touching the queue. If that enqueue never confirmed, replay the
+            // durable outbox instead of reporting success with no directives at all.
+            ack.directives = team.pending_effects().to_vec();
+            return Ok(ack);
+        }
+        let Some(proof) = team
+            .bind_evidence
+            .iter()
+            .rev()
+            .find(|e| e.member == binding.member)
+            .filter(|e| matches(e))
+        else {
+            return Ok(ignored("stale_binding"));
+        };
+        // t40/IDLE-REVOKE: `update_member` revokes the live SID of an idle child too. Its
+        // terminal callback still arrives and must close exactly the revoked generation once.
+        let revoked_generation = member.id.is_empty()
+            && member.revoked_subagent_id.as_deref() == Some(binding.subagent_id.trim());
+        if (member.id != binding.subagent_id && !revoked_generation)
+            || !idle
+                && !team.find_task(tid).is_some_and(|t| {
+                    t.status.is_active()
+                        && t.assignee.as_ref() == Some(&binding.member)
+                        && t.run_id == binding.run_id
+                        && t.attempt_id == binding.attempt_id
+                })
+        {
+            return Ok(ignored("stale_terminal"));
+        }
+        let now = now_ms();
+        team.terminal_evidence.push(crate::types::TerminalEvidence {
+            binding: proof.clone(),
+            spawn_error: error.to_owned(),
+            closed_at: now,
+        });
+        if team.terminal_evidence.len() > MAX_BIND_EVIDENCE {
+            team.terminal_evidence.remove(0);
+        }
+        if idle {
+            // An assign already issued against this SID still needs its CAS token.
+            if !team
+                .tasks
+                .iter()
+                .any(|t| t.status.is_active() && t.assignee.as_ref() == Some(&binding.member))
+            {
+                let owner = team
+                    .find_member_mut(&binding.member)
+                    .expect("validated member");
+                owner.id.clear();
+                owner.status = MemberStatus::Idle;
+            }
+            self.store.save_team(&team)?;
+            return Ok(OperationOutput {
+                summary: "Confirmed taskless exit".into(),
+                team,
+                directives: vec![],
+                extra: BTreeMap::from([("terminalApplied".into(), serde_json::json!(true))]),
+            });
+        }
+        let target = team.pending_handoffs.remove(tid);
+        let member = team
+            .find_member_mut(&binding.member)
+            .expect("validated member");
+        member.id.clear();
+        member.status = MemberStatus::Idle;
+        member.spawn_error = target.is_none().then(|| error.to_owned());
+        let task = team.find_task_mut(tid).expect("validated task");
+        task.stop_work_timer(now);
+        task.status = TaskStatus::Pending;
+        task.attempt_id = None;
+        task.reassigning = None;
+        task.updated_at = now;
+        if target.is_some() {
+            task.assignee = target;
+        }
+        let captain = task.assignee.as_deref() == Some("captain");
+        let mut directives = if captain {
+            claim_task(&mut team, tid, "captain")?.1
+        } else {
+            schedule_ready_tasks(&mut team).directives
+        };
+        if !captain
+            && team
+                .find_member(&binding.member)
+                .is_some_and(|m| m.spawn_error.is_some())
+        {
+            directives.push(EngineDirective::WakeCaptain {
+                directive_id: new_directive_id(),
+                team_id: team.id.clone(),
+                captain_session_id: team.captain_session_id.clone(),
+                message: format!("Member {} exited: {error}. Released {tid}.", binding.member),
+            });
+        }
+        // t48/REVOCATION-OUTBOX: persist every effect produced by the terminal — including the
+        // assign that releases B — before the queue is touched. `bind_member_handler` acks the
+        // ids once enqueue succeeds; when it fails the replay above returns these directives.
+        for directive in &directives {
+            let id = directive.directive_id();
+            if !id.is_empty() && !team.effect_outbox.iter().any(|d| d.directive_id() == id) {
+                team.effect_outbox.push(directive.clone());
+            }
+        }
+        self.store.save_team(&team)?;
+        let _ = discard_for_attempt(
+            &self.store,
+            team_id,
+            &binding.member,
+            binding.attempt_id.as_deref(),
+        );
+        Ok(OperationOutput {
+            summary: format!("Confirmed exit for {tid}"),
+            team,
+            directives,
+            extra: BTreeMap::from([("terminalApplied".into(), serde_json::json!(true))]),
+        })
+    }
+
+    /// Keep active owners reserved until their exit is confirmed.
     pub fn reassign_task(&self, input: &ReassignTaskInput) -> Result<OperationOutput> {
+        self.reassign_task_with_guard(input, |_| Ok(()))
+    }
+
+    /// `reassign_task` plus a caller gate evaluated once the handoff is provably deliverable and
+    /// before anything is persisted (t43/HANDOFF-ORDER-RACE).
+    ///
+    /// The daemon uses it to refuse a handoff while an effect for the same task is still queued
+    /// and unacknowledged: the bridge could replay that retained turn for the old owner after B
+    /// starts. The gate runs after the pre-bind refusal so callers keep both diagnostics, and a
+    /// gate error leaves `reassigning`, `pending_handoffs` and `handoff_id` untouched.
+    pub fn reassign_task_with_guard<F>(
+        &self,
+        input: &ReassignTaskInput,
+        guard: F,
+    ) -> Result<OperationOutput>
+    where
+        F: FnOnce(&TeamState) -> Result<()>,
+    {
         let mut team = self.store.load_team(&input.team_id)?;
         let new_assignee = input.assignee.trim();
         if new_assignee != "captain" && team.find_member(new_assignee).is_none() {
@@ -1022,38 +1689,95 @@ impl TeamEngine {
             ));
         }
 
-        let team_id_for_cancel = team.id.clone();
-        let captain_sid_for_cancel = team.captain_session_id.clone();
-        let mut directives = Vec::new();
-        if let Some(old_owner) = old_task.assignee.as_deref() {
-            if old_owner != "captain" {
-                if let Some(old_aid) = old_task.attempt_id.as_deref() {
-                    let _ = discard_for_attempt(
-                        &self.store,
-                        &team_id_for_cancel,
-                        old_owner,
-                        Some(old_aid),
-                    );
+        if old_task.reassigning.unwrap_or(false) {
+            return Err(TeamsError::InvalidInput("handoff already pending".into()));
+        }
+        if old_task.status.is_active() {
+            if let Some(owner) = old_task.assignee.as_deref().filter(|v| *v != "captain") {
+                let owner_member = team.find_member(owner).cloned();
+                let live_sid = owner_member
+                    .as_ref()
+                    .map(|m| m.id.clone())
+                    .unwrap_or_default();
+                // t44/HANDOFF-PREVIOUS-SID: only a task-scoped proof for *this* attempt can
+                // authorize a cancel. A SID left over from a previous task/attempt says
+                // nothing about whether A is running this one, and the absence of a queued
+                // directive is not proof either (the enqueue between `save_team` and the
+                // queue can fail). Both cases are refused without mutating.
+                let proof = owner_member.as_ref().and_then(|m| {
+                    team.bind_evidence.iter().rev().find(|e| {
+                        e.member == owner
+                            && e.subagent_id == m.id
+                            && e.generation == m.bind_generation
+                            && e.task_id.as_ref() == Some(&old_task.id)
+                            && e.attempt_id == old_task.attempt_id
+                            && e.run_id == old_task.run_id
+                    })
+                });
+                let launch_may_still_bind = team.bind_orders.values().any(|o| {
+                    o.member == owner
+                        && o.task_id.as_deref() == Some(old_task.id.as_str())
+                        && o.attempt_id == old_task.attempt_id
+                });
+                if !live_sid.is_empty() && proof.is_none() {
+                    return Err(TeamsError::InvalidInput(format!(
+                        "handoff for task '{}' requires a task-scoped bind proof of '{owner}' for the current attempt; the member SID belongs to another execution, retry after the bind callback",
+                        input.task_id
+                    )));
                 }
-                if let Some(m) = team.find_member_mut(old_owner) {
-                    if !m.id.is_empty() && old_task.status.is_active() {
+                if live_sid.is_empty() && launch_may_still_bind {
+                    return Err(TeamsError::InvalidInput(format!(
+                        "handoff for task '{}' cannot prove that '{owner}' was not launched (pending order); retry after the bind or spawn failure callback",
+                        input.task_id
+                    )));
+                }
+                // `live_sid` empty is proven-never-launched: there is no child to cancel and
+                // the task is reassigned immediately by the path below.
+                if !live_sid.is_empty() {
+                    let id = new_directive_id();
+                    let task = team.find_task_mut(&input.task_id).expect("validated task");
+                    task.reassigning = Some(true);
+                    task.handoff_id = Some(id);
+                    task.updated_at = now_ms();
+                    team.pending_handoffs
+                        .insert(input.task_id.clone(), new_assignee.to_owned());
+                    let mut directives: Vec<EngineDirective> = team
+                        .handoff_cancellations()
+                        .into_iter()
+                        .filter(|d| {
+                            matches!(d, EngineDirective::CancelMember { member_name, .. } if member_name == owner)
+                        })
+                        .collect();
+                    if directives.is_empty() {
+                        let handoff_id = team
+                            .find_task(&input.task_id)
+                            .and_then(|t| t.handoff_id.clone())
+                            .unwrap_or_else(new_directive_id);
                         directives.push(EngineDirective::CancelMember {
-                            team_id: team_id_for_cancel.clone(),
-                            captain_session_id: captain_sid_for_cancel.clone(),
-                            member_name: m.name.clone(),
-                            subagent_id: m.id.clone(),
-                            reason: input
-                                .reason
-                                .clone()
-                                .unwrap_or_else(|| format!("task {} reassigned", input.task_id)),
+                            directive_id: handoff_id,
+                            team_id: team.id.clone(),
+                            captain_session_id: team.captain_session_id.clone(),
+                            member_name: owner.to_string(),
+                            subagent_id: live_sid,
+                            reason: format!("task {} reassigned", input.task_id),
                         });
                     }
-                    if m.status == MemberStatus::Working {
-                        m.status = MemberStatus::Idle;
-                    }
+                    guard(&team)?;
+                    // The cancel is the effect of this mutation: persist it with `reassigning`
+                    // so a failed enqueue is replayed with the same id (t50).
+                    self.save_with_effects(&mut team, &directives)?;
+                    return Ok(OperationOutput {
+                        team,
+                        directives,
+                        summary: format!(
+                            "Waiting for {owner} to exit before handoff to {new_assignee}"
+                        ),
+                        extra: BTreeMap::new(),
+                    });
                 }
             }
         }
+        let mut directives = Vec::new();
 
         let now = now_ms();
         let next_attempt = old_task.attempt.unwrap_or(0) + 1;
@@ -1078,7 +1802,7 @@ impl TeamEngine {
             directives.extend(sched.directives);
         }
 
-        self.store.save_team(&team)?;
+        self.save_with_effects(&mut team, &directives)?;
 
         Ok(OperationOutput {
             summary: format!(
@@ -1100,7 +1824,7 @@ impl TeamEngine {
     ) -> Result<OperationOutput> {
         let mut team = self.store.load_team(team_id)?;
         let (claimed_task, directives) = claim_task(&mut team, task_id, claimer)?;
-        self.store.save_team(&team)?;
+        self.save_with_effects(&mut team, &directives)?;
 
         let mut extra = BTreeMap::new();
         extra.insert("taskId".to_string(), serde_json::json!(claimed_task.id));
@@ -1108,6 +1832,7 @@ impl TeamEngine {
             "attemptId".to_string(),
             serde_json::json!(claimed_task.attempt_id),
         );
+        extra.insert("runId".to_string(), serde_json::json!(claimed_task.run_id));
 
         Ok(OperationOutput {
             summary: format!("Task '{task_id}' claimed by '{claimer}'."),
@@ -1148,6 +1873,9 @@ impl TeamEngine {
             ));
         }
 
+        if task_snapshot.reassigning.unwrap_or(false) {
+            return Err(TeamsError::InvalidInput("handoff pending".into()));
+        }
         // Enforce attempt_id capability on member updates so stale/revoked attempts cannot overwrite results.
         if input.actor != "captain" {
             if !task_snapshot.status.is_active() {
@@ -1280,6 +2008,7 @@ impl TeamEngine {
 
             if all_done {
                 directives.push(EngineDirective::WakeCaptain {
+                    directive_id: new_directive_id(),
                     team_id: team.id.clone(),
                     captain_session_id: team.captain_session_id.clone(),
                     message: format!(
@@ -1290,6 +2019,7 @@ impl TeamEngine {
                 });
             } else if newly_escalated {
                 directives.push(EngineDirective::WakeCaptain {
+                    directive_id: new_directive_id(),
                     team_id: team.id.clone(),
                     captain_session_id: team.captain_session_id.clone(),
                     message: format!(
@@ -1305,6 +2035,7 @@ impl TeamEngine {
                 });
             } else if deadlocked {
                 directives.push(EngineDirective::WakeCaptain {
+                    directive_id: new_directive_id(),
                     team_id: team.id.clone(),
                     captain_session_id: team.captain_session_id.clone(),
                     message: format!(
@@ -1324,9 +2055,12 @@ impl TeamEngine {
             Vec::new()
         };
 
-        self.store.save_team(&team)?;
+        // Terminal/dispatch effects (downstream assigns, repair launches, captain wake-ups) are
+        // persisted with the transition so a failed enqueue is replayed from the outbox (t50).
+        self.save_with_effects(&mut team, &directives)?;
 
         let mut extra = BTreeMap::new();
+        extra.insert("taskId".to_string(), serde_json::json!(&input.task_id));
         if !unlocked.is_empty() {
             extra.insert("unlockedTasks".to_string(), serde_json::json!(unlocked));
         }
@@ -1398,6 +2132,17 @@ impl TeamEngine {
                 previous.insert("outOfScope".to_string(), serde_json::json!(old));
             }
         }
+        if let Some(raw_scopes) = input.write_scopes {
+            let scopes = normalize_write_scopes(&raw_scopes)?;
+            if let Some(ws) = self.store.workspace_root() {
+                validate_scopes_under_workspace(ws, &scopes)?;
+            }
+            fields.push("writeScopes".to_string());
+            if let Some(old) = task.write_scopes.replace(scopes) {
+                previous.insert("writeScopes".to_string(), serde_json::json!(old));
+            }
+        }
+        validate_objective(&input.task_id, task.objective.as_deref())?;
 
         if fields.is_empty() {
             return Err(TeamsError::InvalidInput(
@@ -1449,6 +2194,7 @@ impl TeamEngine {
         let mut directives = Vec::new();
         if msg.to == "captain" {
             directives.push(EngineDirective::WakeCaptain {
+                directive_id: new_directive_id(),
                 team_id: team.id.clone(),
                 captain_session_id: team.captain_session_id.clone(),
                 message: format!("[Team message from {}]: {}", msg.from, msg.content),
@@ -1456,28 +2202,24 @@ impl TeamEngine {
         } else if !team.is_staged() && !team.is_halted() {
             if let Some(member) = team.find_member(&msg.to) {
                 if member.status != MemberStatus::Removed {
-                    let role = member
-                        .role
-                        .clone()
-                        .unwrap_or_else(|| "teammate".to_string());
-                    let body = format!("[Direct message from {}]: {}", msg.from, msg.content);
-                    if member.id.is_empty() {
-                        directives.push(EngineDirective::SpawnMember {
-                            team_id: team.id.clone(),
-                            captain_session_id: team.captain_session_id.clone(),
-                            member_name: member.name.clone(),
-                            role,
-                            provider: member.provider.clone(),
-                            model: member.model.clone(),
-                            reasoning_effort: member.reasoning_effort.clone(),
-                            execution_prompt: member.execution_prompt.clone(),
-                            tool_filter: member.tool_filter.clone(),
-                            task_id: input.task_id,
-                            attempt_id: input.attempt_id,
-                            initial_prompt: body,
-                        });
-                    } else {
+                    // Live wake of an existing turn only: a mailbox message never spawns a member.
+                    // The explicit `delivery: mail` says so on the wire (the bridge must not infer it).
+                    if !member.id.is_empty() {
+                        let role = member
+                            .role
+                            .clone()
+                            .unwrap_or_else(|| "teammate".to_string());
+                        let body = format!("[Direct message from {}]: {}", msg.from, msg.content);
+                        let active_run = team
+                            .tasks
+                            .iter()
+                            .find(|t| {
+                                t.assignee.as_deref() == Some(member.name.as_str())
+                                    && t.status.is_active()
+                            })
+                            .and_then(|t| t.run_id.clone());
                         directives.push(EngineDirective::WakeMember {
+                            directive_id: new_directive_id(),
                             team_id: team.id.clone(),
                             captain_session_id: team.captain_session_id.clone(),
                             member_name: member.name.clone(),
@@ -1490,6 +2232,8 @@ impl TeamEngine {
                             subagent_id: member.id.clone(),
                             task_id: input.task_id,
                             attempt_id: input.attempt_id,
+                            run_id: active_run,
+                            delivery: Delivery::Mail,
                             message: body,
                         });
                     }
@@ -1504,7 +2248,8 @@ impl TeamEngine {
     pub fn team_status(&self, team_id: &str) -> Result<serde_json::Value> {
         let team = self.store.load_team(team_id)?;
         let team_dir = self.store.team_dir(&team.id);
-        let total_messages = self.store.count_team_messages(&team_dir);
+        // Single pass per inbox: total + unread per agent (B3/t18: status target ≤1 ms core).
+        let (total_messages, unread_by_agent) = self.store.inbox_stats(&team_dir);
 
         let task_summaries: Vec<serde_json::Value> = team
             .tasks
@@ -1522,10 +2267,28 @@ impl TeamEngine {
                     "assignee": t.assignee,
                     "attempt": t.attempt,
                     "attemptId": t.attempt_id,
+                    "runId": t.run_id,
+                    "writeScopes": t.write_scopes,
                     "dependencies": t.dependencies,
                     "waitingOn": waiting_on,
                     "unlocks": unlocks,
                     "output": t.output,
+                })
+            })
+            .collect();
+
+        let bind_evidence_json: Vec<serde_json::Value> = team
+            .bind_evidence
+            .iter()
+            .map(|b| {
+                serde_json::json!({
+                    "directiveId": b.directive_id,
+                    "runId": b.run_id,
+                    "taskId": b.task_id,
+                    "attemptId": b.attempt_id,
+                    "subagentId": b.subagent_id,
+                    "member": b.member,
+                    "boundAt": b.bound_at,
                 })
             })
             .collect();
@@ -1543,7 +2306,7 @@ impl TeamEngine {
                     "model": m.model,
                     "reasoningEffort": m.reasoning_effort,
                     "toolPolicy": m.tool_policy,
-                    "unread": self.store.count_unread(&team_dir, &m.name),
+                    "unread": unread_by_agent.get(&m.name).copied().unwrap_or(0),
                     "spawnError": m.spawn_error,
                 })
             })
@@ -1560,9 +2323,13 @@ impl TeamEngine {
             "haltReason": team.halt_reason,
             "escalated": team.escalated.unwrap_or(false),
             "totalMessages": total_messages,
-            "captainUnread": self.store.count_unread(&team_dir, "captain"),
+            "captainUnread": unread_by_agent.get("captain").copied().unwrap_or(0),
             "members": member_summaries,
             "tasks": task_summaries,
+            "bindings": bind_evidence_json,
+            "bindOrders": team.bind_orders,
+            "terminalEvidence": team.terminal_evidence,
+            "pendingHandoffs": team.pending_handoffs,
         }))
     }
 
@@ -1574,19 +2341,40 @@ impl TeamEngine {
         team.halted = Some(true);
         team.halted_at = Some(now);
         team.halt_reason = reason.map(ToString::to_string);
+        team.bind_orders.clear();
 
         let captain_sid = team.captain_session_id.clone();
         let mut directives = Vec::new();
         for member in &mut team.members {
             if member.status != MemberStatus::Removed {
                 if !member.id.is_empty() {
-                    directives.push(EngineDirective::CancelMember {
+                    let directive = EngineDirective::CancelMember {
+                        // Stable id so a failed enqueue is retried with the same effect
+                        // (t44/REVOCATION-OUTBOX); halt used to lose it entirely.
+                        directive_id: crate::types::cancellation_directive_id(
+                            &team.id,
+                            &member.name,
+                            &member.id,
+                        ),
                         team_id: team.id.clone(),
                         captain_session_id: captain_sid.clone(),
                         member_name: member.name.clone(),
                         subagent_id: member.id.clone(),
                         reason: reason.unwrap_or("team halted by user").to_string(),
-                    });
+                    };
+                    if !team
+                        .effect_outbox
+                        .iter()
+                        .any(|d| d.directive_id() == directive.directive_id())
+                    {
+                        team.effect_outbox.push(directive.clone());
+                    }
+                    directives.push(directive);
+                    if team.tasks.iter().any(|t| {
+                        t.reassigning.unwrap_or(false) && t.assignee.as_ref() == Some(&member.name)
+                    }) {
+                        continue;
+                    }
                     member.id.clear();
                 }
                 if member.status == MemberStatus::Working {
@@ -1597,19 +2385,44 @@ impl TeamEngine {
 
         // Preserve pending work across pause/resume: never cancel non-terminal tasks.
         for task in &mut team.tasks {
+            if task.reassigning.unwrap_or(false) {
+                continue;
+            }
             if task.status == TaskStatus::Pending {
                 task.stop_work_timer(now);
             } else if task.status.is_active() {
                 if let (Some(assignee), Some(old_aid)) =
                     (task.assignee.as_deref(), task.attempt_id.as_deref())
                 {
-                    let _ = crate::mailbox::discard_for_attempt(&self.store, &team.id, assignee, Some(old_aid));
+                    let _ = crate::mailbox::discard_for_attempt(
+                        &self.store,
+                        &team.id,
+                        assignee,
+                        Some(old_aid),
+                    );
                 }
                 task.status = TaskStatus::Pending;
                 task.stop_work_timer(now);
                 task.attempt_id = None;
                 task.reassigning = None;
                 task.updated_at = now;
+            }
+        }
+
+        team.effect_outbox.retain(|d| {
+            !matches!(
+                d,
+                EngineDirective::SpawnMember { .. } | EngineDirective::WakeMember { .. }
+            )
+        });
+        // t48/REVOCATION-OUTBOX: a retried halt no longer regenerates cancels (member ids were
+        // cleared by the first pass), so re-emit whatever is still in the durable outbox.
+        // Without this, the second call reports success with an empty directive list while the
+        // children are never cancelled.
+        for directive in &team.effect_outbox {
+            let id = directive.directive_id();
+            if !id.is_empty() && !directives.iter().any(|d| d.directive_id() == id) {
+                directives.push(directive.clone());
             }
         }
 
@@ -1641,8 +2454,9 @@ impl TeamEngine {
         team.halted = Some(false);
         team.halt_reason = None;
 
-        let sched = schedule_ready_tasks(&mut team);
-        self.store.save_team(&team)?;
+        let mut sched = schedule_ready_tasks(&mut team);
+        sched.directives.extend(team.handoff_cancellations());
+        self.save_with_effects(&mut team, &sched.directives)?;
 
         Ok(OperationOutput {
             summary: format!("Resumed team '{}' (reason: {reason}).", team.id),
@@ -1658,15 +2472,34 @@ impl TeamEngine {
     pub fn update_member(&self, input: UpdateMemberInput) -> Result<OperationOutput> {
         let mut team = self.store.load_team(&input.team_id)?;
         let name = input.name.trim();
+        if team
+            .tasks
+            .iter()
+            .any(|t| t.reassigning.unwrap_or(false) && t.assignee.as_deref() == Some(name))
+            || team.pending_handoffs.values().any(|target| target == name)
+        {
+            return Err(TeamsError::InvalidInput("handoff pending".into()));
+        }
         let mut directives = Vec::new();
+        // t44/REVOCATION-OUTBOX: a cancel persisted with a previous mutation but never
+        // confirmed queued is re-emitted on retry with its original id.
+        directives.extend(
+            team.effect_outbox
+                .iter()
+                .filter(|d| {
+                    matches!(d, EngineDirective::CancelMember { member_name, .. } if member_name == name)
+                })
+                .cloned(),
+        );
 
-        let (resolved_policy_opt, resolved_filter_opt) = match input.tool_policy.as_deref().map(str::trim) {
-            Some(pid) if !pid.is_empty() => {
-                let filter = self.config.resolve_policy_id(pid)?;
-                (Some(pid.to_string()), Some(filter))
-            }
-            _ => (None, None),
-        };
+        let (resolved_policy_opt, resolved_filter_opt) =
+            match input.tool_policy.as_deref().map(str::trim) {
+                Some(pid) if !pid.is_empty() => {
+                    let filter = self.config.resolve_policy_id(pid)?;
+                    (Some(pid.to_string()), Some(filter))
+                }
+                _ => (None, None),
+            };
 
         let captain_id = team.captain_session_id.clone();
         let team_id = team.id.clone();
@@ -1680,8 +2513,16 @@ impl TeamEngine {
         // If a previous subagent handle existed and the member is being reconfigured, cancel it if
         // still working and clear `id` so the next launch binds cleanly to the new model/effort.
         let old_subagent_id = member.id.clone();
-        let was_working = member.status == MemberStatus::Working;
-        if let Some(role) = input.role.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        // t40/IDLE-REVOKE: a live child that is merely Idle still owns its SID. Revoking the
+        // lease must cancel that SID too, otherwise the orphan keeps writing and its late
+        // terminal callback is rejected as `stale_terminal` forever.
+        let had_live_sid = !old_subagent_id.trim().is_empty();
+        if let Some(role) = input
+            .role
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             member.role = Some(role.to_string());
         }
         if let Some(prov) = input.provider {
@@ -1719,16 +2560,40 @@ impl TeamEngine {
         member.spawn_error = None;
         member.id = String::new();
         member.status = MemberStatus::Idle;
+        if had_live_sid {
+            member.revoked_subagent_id = Some(old_subagent_id.clone());
+        }
 
-        if was_working && !old_subagent_id.is_empty() {
-            directives.push(EngineDirective::CancelMember {
+        if had_live_sid {
+            let directive = EngineDirective::CancelMember {
+                // Stable id: a retry/recovery re-emits this same effect (t44/REVOCATION-OUTBOX).
+                directive_id: crate::types::cancellation_directive_id(
+                    &team_id,
+                    name,
+                    &old_subagent_id,
+                ),
                 team_id: team_id.clone(),
                 captain_session_id: captain_id,
                 member_name: name.to_string(),
-                subagent_id: old_subagent_id,
-                reason: format!("member '{name}' model/effort updated in-place"),
-            });
+                subagent_id: old_subagent_id.clone(),
+                reason: format!("member '{name}' lease revoked (model/effort/policy updated)"),
+            };
+            if !team
+                .effect_outbox
+                .iter()
+                .any(|d| d.directive_id() == directive.directive_id())
+            {
+                team.effect_outbox.push(directive.clone());
+            }
+            if !directives
+                .iter()
+                .any(|d| d.directive_id() == directive.directive_id())
+            {
+                directives.push(directive);
+            }
         }
+        team.bind_orders.retain(|_, order| order.member != name);
+        team.effect_outbox.retain(|d| !matches!(d, EngineDirective::SpawnMember { member_name, .. } | EngineDirective::WakeMember { member_name, .. } if member_name == name));
         // Unconditionally release any active task held by this member so it re-dispatches cleanly on the new model.
         let now = now_ms();
         for t in &mut team.tasks {
@@ -1745,13 +2610,35 @@ impl TeamEngine {
             directives.extend(sched.directives);
         }
 
-        self.store.save_team(&team)?;
+        // t50: the revocation cancel *and* the re-dispatch the new model produced are both
+        // persisted before the queue is touched. Only the cancel was durable before, so a
+        // failed enqueue of the fresh assign left the member idle with ready work forever.
+        self.save_with_effects(&mut team, &directives)?;
         Ok(OperationOutput {
             summary: format!("Updated member '{name}' in-place in team '{}'.", team.id),
             team,
             directives,
             extra: BTreeMap::new(),
         })
+    }
+
+    /// Remove effects from the durable outbox once the queue confirmed them (`t44`).
+    ///
+    /// Returns how many entries were dropped. A missing team or an already-clean outbox is a
+    /// no-op so a retried ACK stays idempotent.
+    pub fn ack_effect_outbox(&self, team_id: &str, ids: &[String]) -> Result<usize> {
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let mut team = self.store.load_team(team_id)?;
+        let before = team.effect_outbox.len();
+        team.effect_outbox
+            .retain(|d| !ids.iter().any(|id| id == d.directive_id()));
+        let removed = before - team.effect_outbox.len();
+        if removed > 0 {
+            self.store.save_team(&team)?;
+        }
+        Ok(removed)
     }
 
     /// Persist a consolidated final resolution summary for a team (shown in the `WebUI` Resolution tab).
@@ -1787,6 +2674,7 @@ impl TeamEngine {
         for member in &mut team.members {
             if member.status != MemberStatus::Removed && !member.id.is_empty() {
                 directives.push(EngineDirective::CancelMember {
+                    directive_id: new_directive_id(),
                     team_id: team.id.clone(),
                     captain_session_id: captain_sid.clone(),
                     member_name: member.name.clone(),
@@ -1830,6 +2718,7 @@ impl TeamEngine {
         }
         let mut out = self.delete_and_archive(team_id, Some("staged plan discarded by user"))?;
         out.directives.push(EngineDirective::WakeCaptain {
+            directive_id: new_directive_id(),
             team_id: out.team.id.clone(),
             captain_session_id: out.team.captain_session_id.clone(),
             message: format!(
@@ -1852,6 +2741,7 @@ impl TeamEngine {
         for member in &team.members {
             if member.status != MemberStatus::Removed && !member.id.is_empty() {
                 directives.push(EngineDirective::CancelMember {
+                    directive_id: new_directive_id(),
                     team_id: team.id.clone(),
                     captain_session_id: captain_sid.clone(),
                     member_name: member.name.clone(),
@@ -1963,6 +2853,8 @@ impl TeamEngine {
             status: MemberStatus::Idle,
             stopping: None,
             spawn_error: None,
+            bind_generation: 0,
+            revoked_subagent_id: None,
         })
     }
 
@@ -1986,7 +2878,12 @@ impl TeamEngine {
                 }
             }
 
+            // `writeScopes` must survive plan -> draft -> edit_plan (t18/SCOPES); normalize
+            // here so a plan cannot smuggle globs, `..` or workspace-escaping paths.
+            let write_scopes = normalize_optional_write_scopes(row.write_scopes)?;
             let task = TeamTask {
+                write_scopes,
+                run_id: None,
                 profile_seed_id: row.id,
                 id: assigned_id,
                 subject: row.subject,
@@ -2106,6 +3003,25 @@ impl TeamEngine {
             t.assignee.as_deref() == Some(member_name)
                 && matches!(t.status, TaskStatus::Claimed | TaskStatus::InProgress)
         })?;
+        let sid = clean_sid?;
+        if open_task.reassigning.unwrap_or(false)
+            || member.id != sid
+            || !team
+                .bind_evidence
+                .iter()
+                .rev()
+                .find(|e| e.member == member_name)
+                .is_some_and(|e| {
+                    e.subagent_id == sid
+                        && e.generation == member.bind_generation
+                        && e.task_id.as_ref() == Some(&open_task.id)
+                        && e.run_id == open_task.run_id
+                        && e.attempt_id == open_task.attempt_id
+                        && e.directive_id.is_some()
+                })
+        {
+            return None;
+        }
         let status_str = open_task.status.to_string();
         let subj = if open_task.subject.trim().is_empty() {
             open_task.id.as_str()
@@ -2133,6 +3049,7 @@ impl TeamEngine {
             .unwrap_or_else(|| "teammate".to_string());
         let subagent_id = clean_sid.map_or_else(|| member.id.clone(), ToString::to_string);
         let directive = EngineDirective::WakeMember {
+            directive_id: new_directive_id(),
             team_id: team.id.clone(),
             captain_session_id: team.captain_session_id.clone(),
             member_name: member.name.clone(),
@@ -2145,9 +3062,74 @@ impl TeamEngine {
             subagent_id,
             task_id: Some(open_task.id.clone()),
             attempt_id: Some(attempt_id.clone()),
+            run_id: open_task.run_id.clone(),
+            delivery: Delivery::Assign,
             message,
         };
         Some((open_task.id.clone(), attempt_id, directive))
+    }
+
+    /// Fail an attempt that already consumed its continuation without closing the task
+    /// (`t44/CONTINUATION-EXHAUSTION`).
+    ///
+    /// Unlike a spawn error, the task is **not** released for another attempt: releasing it
+    /// would schedule a third launch of the same work after the second exit, which is exactly
+    /// the T36 regression. The task becomes terminal (`Failed`) and the Captain is notified.
+    pub fn fail_exhausted_attempt(
+        &self,
+        team_id: &str,
+        task_id: &str,
+        attempt_id: &str,
+        member_name: &str,
+        subagent_id: &str,
+        reason: &str,
+    ) -> Result<OperationOutput> {
+        let mut team = self.store.load_team(team_id)?;
+        let now = now_ms();
+        let mut applied = false;
+        if let Some(task) = team.find_task_mut(task_id) {
+            if task.status.is_active() && task.attempt_id.as_deref() == Some(attempt_id) {
+                task.status = TaskStatus::Failed;
+                task.stop_work_timer(now);
+                task.attempt_id = None;
+                task.updated_at = now;
+                applied = true;
+            }
+        }
+        team.mark_continuation_exhausted(task_id, attempt_id);
+        if let Some(member) = team.find_member_mut(member_name) {
+            if !subagent_id.is_empty() && member.id == subagent_id {
+                member.id.clear();
+            }
+            if !subagent_id.is_empty() {
+                member.revoked_subagent_id = Some(subagent_id.to_string());
+            }
+            member.spawn_error = Some(format!("auto-recovery exhausted: {reason}"));
+            member.status = MemberStatus::Idle;
+        }
+        let directives = if applied {
+            vec![EngineDirective::WakeCaptain {
+                directive_id: new_directive_id(),
+                team_id: team.id.clone(),
+                captain_session_id: team.captain_session_id.clone(),
+                message: format!(
+                    "[Recovery] Task '{task_id}' failed: member '{member_name}' exited twice without closing it; no further continuation was granted."
+                ),
+            }]
+        } else {
+            Vec::new()
+        };
+        self.save_with_effects(&mut team, &directives)?;
+        Ok(OperationOutput {
+            summary: if applied {
+                format!("Task '{task_id}' failed after exhausting its continuation.")
+            } else {
+                format!("Task '{task_id}' was already terminal; exhaustion recorded only.")
+            },
+            team,
+            directives,
+            extra: BTreeMap::from([("terminalApplied".into(), serde_json::json!(applied))]),
+        })
     }
 
     /// Escalate when an auto-recovery turn also exited without closing the active task:
@@ -2168,12 +3150,22 @@ impl TeamEngine {
     }
 }
 
-fn build_spawn_directives(team: &TeamState) -> Vec<EngineDirective> {
-    team.members
+fn build_spawn_directives(team: &mut TeamState) -> Vec<EngineDirective> {
+    let names: Vec<String> = team
+        .members
         .iter()
         .filter(|m| m.status != MemberStatus::Removed && m.id.is_empty())
-        .map(|m| spawn_directive_for(team, m))
-        .collect()
+        .map(|m| m.name.clone())
+        .collect();
+    let mut orders = Vec::new();
+    for name in names {
+        if let Some(member) = team.find_member(&name).cloned() {
+            orders.push(spawn_directive_for(team, &member));
+        }
+    }
+    // Record issuance before the caller persists the team (t28/B1).
+    team.note_bind_orders(&orders);
+    orders
 }
 
 fn spawn_directive_for(team: &TeamState, member: &TeamMember) -> EngineDirective {
@@ -2186,6 +3178,7 @@ fn spawn_directive_for(team: &TeamState, member: &TeamMember) -> EngineDirective
         member.name, role, team.name, team.id
     );
     EngineDirective::SpawnMember {
+        directive_id: new_directive_id(),
         team_id: team.id.clone(),
         captain_session_id: team.captain_session_id.clone(),
         member_name: member.name.clone(),
@@ -2197,6 +3190,7 @@ fn spawn_directive_for(team: &TeamState, member: &TeamMember) -> EngineDirective
         tool_filter: member.tool_filter.clone(),
         task_id: None,
         attempt_id: None,
+        run_id: None,
         initial_prompt,
     }
 }

@@ -318,7 +318,22 @@ class TeamsDaemonClient:
         member_name: str,
         subagent_id: str,
         spawn_error: str | None = None,
+        captain_session_id: str | None = None,
+        task_id: str | None = None,
+        attempt_id: str | None = None,
+        run_id: str | None = None,
+        directive_id: str | None = None,
+        previous_subagent_id: str | None = None,
+        terminal: bool = False,
     ) -> dict[str, Any]:
+        """Bind a live subagent to a member.
+
+        The run identity (`runId`/`taskId`/`attemptId`/`captainSessionId`) is optional so a
+        legacy daemon keeps receiving the historical payload; when present the daemon can
+        reject stale or cross-session callbacks instead of mutating state (CONTRATO §3).
+        `directiveId` adds the replay fence: the daemon records the bind proof per order and
+        answers `already_bound`/`replayed_directive` instead of rebinding (t24/B1, t26).
+        """
         payload: dict[str, Any] = {
             "workspace": workspace,
             "teamId": team_id,
@@ -327,6 +342,20 @@ class TeamsDaemonClient:
         }
         if spawn_error:
             payload["spawnError"] = spawn_error
+        if captain_session_id:
+            payload["captainSessionId"] = captain_session_id
+        if task_id:
+            payload["taskId"] = task_id
+        if attempt_id:
+            payload["attemptId"] = attempt_id
+        if run_id:
+            payload["runId"] = run_id
+        if directive_id:
+            payload["directiveId"] = directive_id
+        if terminal:
+            payload["terminal"] = True
+        if previous_subagent_id:
+            payload["previousSubagentId"] = previous_subagent_id
         return self._request("POST", "/api/v1/members/bind", payload)
 
     def poll_directives(
@@ -334,13 +363,17 @@ class TeamsDaemonClient:
         workspace: str | None = None,
         *,
         host: str | None = None,
+        lease_ms: int = 60_000,
     ) -> list[dict[str, Any]]:
         params: list[str] = []
         if workspace:
             params.append(f"workspace={urllib.parse.quote(workspace)}")
         if host:
             params.append(f"host={urllib.parse.quote(host)}")
-        qs = f"?{'&'.join(params)}" if params else ""
+        # Always lease: a drained directive is lost if the process dies before applying it
+        # (t18/LEASE). The lease expires on its own and the daemon re-delivers.
+        params.append(f"lease_ms={int(lease_ms)}")
+        qs = f"?{'&'.join(params)}"
         res = self._request("GET", f"/api/v1/directives/poll{qs}")
         items = res.get("directives")
         return items if isinstance(items, list) else []
@@ -350,6 +383,10 @@ class TeamsDaemonClient:
         if not clean:
             return {"ok": True, "acked": 0}
         return self._request("POST", "/api/v1/directives/ack", {"ids": clean})
+
+    def health(self) -> dict[str, Any]:
+        """Daemon `/health` (no auth): carries the per-boot `instanceId` (t28/RECOVERY)."""
+        return self._request("GET", "/health", None)
 
     def recover_teams(
         self,
