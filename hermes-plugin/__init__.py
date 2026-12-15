@@ -197,6 +197,21 @@ def register(ctx: Any) -> None:
                 actor = str(raw_actor_override or resolved_member or "captain")
 
             if tool_name == "agent_teams_create":
+                if payload.get("teamTemplateId") and not payload.get("members"):
+                    try:
+                        _tt = role_engine.resolve_team_template(
+                            client,
+                            str(payload["teamTemplateId"]),
+                            profile=role_engine.profile_id_for_home(),
+                        )
+                        payload["members"] = _tt["members"]
+                    except role_engine.RoleResolutionError as _exc:
+                        return json.dumps({
+                            "ok": False,
+                            "code": _exc.code,
+                            "error": str(_exc),
+                            "details": getattr(_exc, "details", None),
+                        })
                 payload.setdefault("captainSessionId", session_id)
                 payload.setdefault("captainHost", bridge.host_kind)
                 cap_provider, cap_model, cap_effort = _resolve_captain_route(

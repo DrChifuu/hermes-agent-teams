@@ -10,6 +10,10 @@ TOOL_SCHEMAS: dict[str, dict] = {
             "type": "object",
             "properties": {
                 "name": {"type": "string", "description": "Short team name (e.g. harbor-stockroom)."},
+                "teamTemplateId": {
+                    "type": "string",
+                    "description": "Optional saved team template ID from /api/v1/team-templates to expand members fail-closed.",
+                },
                 "description": {"type": "string", "description": "Team goal and scope summary."},
                 "profile": {"type": "string", "description": "Optional named multi-role profile id."},
                 "approval": {

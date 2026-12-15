@@ -329,3 +329,16 @@
   .atg-banner{flex-direction:column;}
   .atg-banner-actions{justify-content:flex-start;}
 }
+
+/* Plantillas de equipo personalizables */
+.atg-tpl-section-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; margin-bottom: 6px; }
+.atg-tpl-section-head h3 { margin: 0; }
+.atg-tpl-count { font-style: normal; opacity: 0.75; font-size: 0.85em; }
+.atg-team-role-meta { font-style: normal; opacity: 0.78; font-size: 0.85em; font-family: var(--font-mono, ui-monospace, monospace); }
+.atg-badge-missing { display: inline-block; padding: 1px 6px; border-radius: 999px; font-size: 11px; color: var(--danger, #f87171); border: 1px solid var(--danger, #f87171); }
+.atg-badge-custom { display: inline-block; padding: 1px 6px; border-radius: 999px; font-size: 11px; opacity: 0.85; border: 1px solid currentColor; }
+.atg-preview-row.is-missing { border-color: var(--danger, #f87171); }
+.atg-team-checklist { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 8px; margin-top: 6px; }
+.atg-team-check-item { display: flex; align-items: flex-start; gap: 8px; padding: 8px 10px; border: 1px solid var(--border, rgba(255,255,255,0.12)); border-radius: 8px; cursor: pointer; }
+.atg-team-check-item.is-checked { border-color: var(--accent, #60a5fa); background: rgba(96, 165, 250, 0.08); }
+.atg-team-check-item input { margin-top: 3px; }

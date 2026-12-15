@@ -161,6 +161,15 @@ pub fn role_router() -> Router<AppState> {
             "/api/v1/roles/{id}",
             put(put_role_handler).delete(delete_role_handler),
         )
+        .route("/api/v1/team-templates", get(list_team_templates_handler))
+        .route(
+            "/api/v1/team-templates/validate",
+            post(validate_team_template_handler),
+        )
+        .route(
+            "/api/v1/team-templates/{id}",
+            put(put_team_template_handler).delete(delete_team_template_handler),
+        )
 }
 
 #[derive(Debug, Deserialize)]
@@ -948,6 +957,433 @@ fn now_iso8601() -> String {
     format!("{year:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}Z")
 }
 
+
+const MAX_TEAM_TEMPLATES: usize = 64;
+const MAX_TEAM_TEMPLATE_ROLES: usize = 32;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TeamTemplate {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    pub role_template_ids: Vec<String>,
+    #[serde(default)]
+    pub revision: u64,
+    #[serde(default)]
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TeamTemplatesDocument {
+    #[serde(default = "default_store_version")]
+    version: u32,
+    #[serde(default)]
+    revision: u64,
+    #[serde(default)]
+    team_templates: Vec<TeamTemplate>,
+}
+
+impl Default for TeamTemplatesDocument {
+    fn default() -> Self {
+        Self {
+            version: DEFAULT_STORE_VERSION,
+            revision: 0,
+            team_templates: Vec::new(),
+        }
+    }
+}
+
+fn team_templates_file(home: &FsPath) -> PathBuf {
+    home.join("agent-teams").join("team-templates.json")
+}
+
+fn load_team_templates_document(path: &FsPath) -> Result<TeamTemplatesDocument, RoleApiError> {
+    let raw = match std::fs::read(path) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(TeamTemplatesDocument::default())
+        }
+        Err(err) => {
+            return Err(RoleApiError::unreadable(format!(
+                "cannot read {}: {err}",
+                path.display()
+            )))
+        }
+    };
+    serde_json::from_slice(&raw).map_err(|err| {
+        RoleApiError::unreadable(format!(
+            "corrupt team-templates store {}: {err}",
+            path.display()
+        ))
+    })
+}
+
+fn save_team_templates_document(
+    path: &FsPath,
+    doc: &TeamTemplatesDocument,
+) -> Result<(), RoleApiError> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| RoleApiError::unreadable("team-templates path has no parent directory"))?;
+    std::fs::create_dir_all(parent).map_err(|err| {
+        RoleApiError::unreadable(format!("cannot create {}: {err}", parent.display()))
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+    }
+    let data = serde_json::to_vec_pretty(doc)
+        .map_err(|err| RoleApiError::unreadable(format!("serialize team-templates: {err}")))?;
+    let tmp = parent.join(format!(
+        ".team-templates.json.tmp.{}.{}",
+        std::process::id(),
+        doc.revision
+    ));
+    std::fs::write(&tmp, &data)
+        .map_err(|err| RoleApiError::unreadable(format!("write {}: {err}", tmp.display())))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600)).map_err(|err| {
+            let _ = std::fs::remove_file(&tmp);
+            RoleApiError::unreadable(format!("chmod {}: {err}", tmp.display()))
+        })?;
+    }
+    std::fs::rename(&tmp, path).map_err(|err| {
+        let _ = std::fs::remove_file(&tmp);
+        RoleApiError::unreadable(format!(
+            "rename {} -> {}: {err}",
+            tmp.display(),
+            path.display()
+        ))
+    })?;
+    Ok(())
+}
+
+fn validate_team_template_candidate(
+    roles_doc: &RolesDocument,
+    body: &Value,
+    path_id: Option<&str>,
+) -> Result<TeamTemplate, (Vec<ValidationIssue>, Vec<String>)> {
+    let mut issues = Vec::new();
+    let mut missing_ids = Vec::new();
+    let Some(obj) = body.as_object() else {
+        issues.push(issue("body", "invalid_body", "request body must be a JSON object"));
+        return Err((issues, missing_ids));
+    };
+
+    let body_id = obj
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let id = match path_id {
+        Some(pid) => {
+            if !body_id.is_empty() && body_id != pid {
+                issues.push(issue(
+                    "id",
+                    "id_mismatch",
+                    format!("body id {body_id} does not match path id {pid}"),
+                ));
+            }
+            pid.to_string()
+        }
+        None => body_id.to_string(),
+    };
+    if !valid_role_id(&id) {
+        issues.push(issue(
+            "id",
+            "invalid_id",
+            format!("team template id {id} must match [a-z0-9][a-z0-9._-]{{1,63}}"),
+        ));
+    }
+
+    let name = obj
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
+    if name.is_empty() || name.chars().count() > 80 {
+        issues.push(issue(
+            "name",
+            "invalid_name",
+            "name must be 1..=80 characters",
+        ));
+    } else if contains_secret(&name) {
+        issues.push(issue(
+            "name",
+            "secret_not_allowed",
+            "name must not contain secrets or credentials",
+        ));
+    }
+
+    let description = obj
+        .get("description")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
+    if description.chars().count() > 400 {
+        issues.push(issue(
+            "description",
+            "invalid_description",
+            "description must be at most 400 characters",
+        ));
+    } else if !description.is_empty() && contains_secret(&description) {
+        issues.push(issue(
+            "description",
+            "secret_not_allowed",
+            "description must not contain secrets or credentials",
+        ));
+    }
+
+    let mut role_template_ids = Vec::new();
+    match obj.get("roleTemplateIds").and_then(Value::as_array) {
+        None => {
+            issues.push(issue(
+                "roleTemplateIds",
+                "invalid_role_template_ids",
+                "roleTemplateIds must be a non-empty array of role template IDs",
+            ));
+        }
+        Some(arr) => {
+            if arr.is_empty() || arr.len() > MAX_TEAM_TEMPLATE_ROLES {
+                issues.push(issue(
+                    "roleTemplateIds",
+                    "invalid_role_template_ids",
+                    format!("roleTemplateIds must contain 1..={MAX_TEAM_TEMPLATE_ROLES} entries"),
+                ));
+            }
+            let mut seen = std::collections::BTreeSet::new();
+            let enabled_roles: std::collections::BTreeSet<&str> = roles_doc
+                .roles
+                .iter()
+                .filter(|r| r.enabled)
+                .map(|r| r.id.as_str())
+                .collect();
+            for item in arr {
+                let Some(raw_rid) = item.as_str() else {
+                    issues.push(issue(
+                        "roleTemplateIds",
+                        "invalid_role_template_ids",
+                        "each roleTemplateId must be a string",
+                    ));
+                    continue;
+                };
+                let rid = raw_rid.trim();
+                if !valid_role_id(rid) {
+                    issues.push(issue(
+                        "roleTemplateIds",
+                        "invalid_role_id",
+                        format!("invalid roleTemplateId {rid}"),
+                    ));
+                    continue;
+                }
+                if !seen.insert(rid.to_string()) {
+                    issues.push(issue(
+                        "roleTemplateIds",
+                        "duplicate_role_template_id",
+                        format!("duplicate roleTemplateId {rid}"),
+                    ));
+                    continue;
+                }
+                if !enabled_roles.contains(rid) {
+                    missing_ids.push(rid.to_string());
+                    issues.push(issue(
+                        "roleTemplateIds",
+                        "role_template_not_found",
+                        format!("role template {rid} does not exist or is disabled in roles.json"),
+                    ));
+                    continue;
+                }
+                role_template_ids.push(rid.to_string());
+            }
+        }
+    }
+
+    if !issues.is_empty() {
+        return Err((issues, missing_ids));
+    }
+
+    Ok(TeamTemplate {
+        id,
+        name,
+        description,
+        role_template_ids,
+        revision: 0,
+        updated_at: String::new(),
+    })
+}
+
+async fn list_team_templates_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<ProfileQuery>,
+) -> Result<Json<Value>, RoleApiError> {
+    verify_request_auth(state.auth_mode(), &headers)?;
+    let (home, label) = resolve_profile_home(&state, q.profile.as_deref())?;
+    let _guard = roles_lock()
+        .lock()
+        .map_err(|_| RoleApiError::unreadable("roles store lock poisoned"))?;
+    let doc = load_team_templates_document(&team_templates_file(&home))?;
+    Ok(Json(json!({
+        "ok": true,
+        "profile": label,
+        "revision": doc.revision,
+        "teamTemplates": doc.team_templates,
+    })))
+}
+
+async fn put_team_template_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Query(q): Query<ProfileQuery>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, RoleApiError> {
+    verify_request_auth(state.auth_mode(), &headers)?;
+    if !valid_role_id(&id) {
+        return Err(RoleApiError::bad_request(
+            "invalid_id",
+            format!("team template id {id} must match [a-z0-9][a-z0-9._-]{{1,63}}"),
+        ));
+    }
+    let expected = expected_revision(&headers, &body)?;
+    let (home, label) = resolve_profile_home(&state, q.profile.as_deref())?;
+    let _guard = roles_lock()
+        .lock()
+        .map_err(|_| RoleApiError::unreadable("roles store lock poisoned"))?;
+    let roles_doc = load_document(&roles_file(&home))?;
+    let path = team_templates_file(&home);
+    let mut doc = load_team_templates_document(&path)?;
+    let existing_idx = doc.team_templates.iter().position(|t| t.id == id);
+    let current_revision = existing_idx.map_or(0, |idx| doc.team_templates[idx].revision);
+    if let Some(expected) = expected {
+        if expected != current_revision {
+            return Err(RoleApiError::new(
+                StatusCode::CONFLICT,
+                "revision_conflict",
+                format!(
+                    "team template {id} is at revision {current_revision}, expected {expected}"
+                ),
+            )
+            .with_details(
+                json!({ "currentRevision": current_revision, "expectedRevision": expected }),
+            ));
+        }
+    }
+    let mut normalized = validate_team_template_candidate(&roles_doc, &body, Some(&id))
+        .map_err(|(issues, missing_ids)| {
+            let code = issues
+                .first()
+                .map_or("validation_failed", |i| i.code.as_str());
+            let message = issues
+                .iter()
+                .map(|i| format!("{}: {}", i.field, i.message))
+                .collect::<Vec<_>>()
+                .join("; ");
+            let mut details = json!({ "errors": issues, "profile": label });
+            if !missing_ids.is_empty() {
+                details["missingIds"] = json!(missing_ids);
+            }
+            RoleApiError::new(StatusCode::BAD_REQUEST, code, message).with_details(details)
+        })?;
+    let new_revision = current_revision.saturating_add(1);
+    normalized.revision = new_revision;
+    normalized.updated_at = now_iso8601();
+    if let Some(idx) = existing_idx {
+        doc.team_templates[idx] = normalized.clone();
+    } else {
+        if doc.team_templates.len() >= MAX_TEAM_TEMPLATES {
+            return Err(RoleApiError::bad_request(
+                "too_many_team_templates",
+                format!("at most {MAX_TEAM_TEMPLATES} team templates are allowed"),
+            ));
+        }
+        doc.team_templates.push(normalized.clone());
+    }
+    doc.team_templates.sort_by(|a, b| a.id.cmp(&b.id));
+    doc.version = DEFAULT_STORE_VERSION;
+    doc.revision = doc.revision.saturating_add(1);
+    save_team_templates_document(&path, &doc)?;
+    Ok(Json(json!({
+        "ok": true,
+        "revision": normalized.revision,
+        "storeRevision": doc.revision,
+        "profile": label,
+        "teamTemplate": normalized,
+    })))
+}
+
+async fn delete_team_template_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Query(q): Query<ProfileQuery>,
+) -> Result<Json<Value>, RoleApiError> {
+    verify_request_auth(state.auth_mode(), &headers)?;
+    if !valid_role_id(&id) {
+        return Err(RoleApiError::bad_request(
+            "invalid_id",
+            format!("team template id {id} must match [a-z0-9][a-z0-9._-]{{1,63}}"),
+        ));
+    }
+    let (home, _label) = resolve_profile_home(&state, q.profile.as_deref())?;
+    let _guard = roles_lock()
+        .lock()
+        .map_err(|_| RoleApiError::unreadable("roles store lock poisoned"))?;
+    let path = team_templates_file(&home);
+    let mut doc = load_team_templates_document(&path)?;
+    let Some(idx) = doc.team_templates.iter().position(|t| t.id == id) else {
+        return Err(RoleApiError::new(
+            StatusCode::NOT_FOUND,
+            "team_template_not_found",
+            format!("team template {id} not found"),
+        ));
+    };
+    doc.team_templates.remove(idx);
+    doc.revision = doc.revision.saturating_add(1);
+    save_team_templates_document(&path, &doc)?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn validate_team_template_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<ProfileQuery>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, RoleApiError> {
+    verify_request_auth(state.auth_mode(), &headers)?;
+    let (home, label) = resolve_profile_home(&state, q.profile.as_deref())?;
+    let _guard = roles_lock()
+        .lock()
+        .map_err(|_| RoleApiError::unreadable("roles store lock poisoned"))?;
+    let roles_doc = load_document(&roles_file(&home))?;
+    match validate_team_template_candidate(&roles_doc, &body, None) {
+        Ok(tpl) => Ok(Json(json!({
+            "ok": true,
+            "profile": label,
+            "teamTemplate": tpl,
+        }))),
+        Err((errors, missing_ids)) => {
+            let mut out = json!({
+                "ok": false,
+                "profile": label,
+                "errors": errors,
+            });
+            if !missing_ids.is_empty() {
+                out["missingIds"] = json!(missing_ids);
+            }
+            Ok(Json(out))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1115,5 +1551,115 @@ mod tests {
         let ts = now_iso8601();
         assert!(ts.ends_with('Z'));
         assert_eq!(ts.len(), 20);
+    }
+
+    #[test]
+    fn team_template_validation_and_crud_fail_closed() {
+        let dir = std::env::temp_dir().join(format!("hermes-tt-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let roles_doc = RolesDocument {
+            version: DEFAULT_STORE_VERSION,
+            revision: 1,
+            roles: vec![
+                RoleTemplate {
+                    id: "role-a".to_string(),
+                    name: "Role A".to_string(),
+                    base_role: "capitan".to_string(),
+                    provider: Some("openai-codex".to_string()),
+                    model: Some("gpt-6.3-astra".to_string()),
+                    reasoning_effort: None,
+                    tool_policy: "coding".to_string(),
+                    skills: vec![],
+                    execution_prompt: None,
+                    enabled: true,
+                    revision: 1,
+                    updated_at: String::new(),
+                },
+                RoleTemplate {
+                    id: "role-disabled".to_string(),
+                    name: "Disabled".to_string(),
+                    base_role: "revisor".to_string(),
+                    provider: None,
+                    model: None,
+                    reasoning_effort: None,
+                    tool_policy: "readonly".to_string(),
+                    skills: vec![],
+                    execution_prompt: None,
+                    enabled: false,
+                    revision: 1,
+                    updated_at: String::new(),
+                },
+            ],
+        };
+
+        // 1. Valid candidate
+        let ok = validate_team_template_candidate(
+            &roles_doc,
+            &json!({
+                "id": "general-nube",
+                "name": "General Nube",
+                "description": "Equipo base",
+                "roleTemplateIds": ["role-a"]
+            }),
+            Some("general-nube"),
+        );
+        assert!(ok.is_ok(), "expected valid team template: {ok:?}");
+
+        // 2. Missing / disabled role fails closed with missingIds
+        let err = validate_team_template_candidate(
+            &roles_doc,
+            &json!({
+                "id": "general-nube",
+                "name": "General Nube",
+                "roleTemplateIds": ["role-a", "missing-role", "role-disabled"]
+            }),
+            Some("general-nube"),
+        )
+        .unwrap_err();
+        assert_eq!(err.1, vec!["missing-role".to_string(), "role-disabled".to_string()]);
+        assert!(err.0.iter().any(|i| i.code == "role_template_not_found"));
+
+        // 3. Duplicate roleTemplateIds rejected
+        let dup = validate_team_template_candidate(
+            &roles_doc,
+            &json!({
+                "id": "general-nube",
+                "name": "General Nube",
+                "roleTemplateIds": ["role-a", "role-a"]
+            }),
+            Some("general-nube"),
+        )
+        .unwrap_err();
+        assert!(dup.0.iter().any(|i| i.code == "duplicate_role_template_id"));
+
+        // 4. Secret rejected
+        let sec = validate_team_template_candidate(
+            &roles_doc,
+            &json!({
+                "id": "general-nube",
+                "name": "General Nube",
+                "description": "sk-1234567890abcdefghijklmnop",
+                "roleTemplateIds": ["role-a"]
+            }),
+            Some("general-nube"),
+        )
+        .unwrap_err();
+        assert!(sec.0.iter().any(|i| i.code == "secret_not_allowed"));
+
+        // 5. Atomic save + reload
+        let path = team_templates_file(&dir);
+        let mut doc = load_team_templates_document(&path).unwrap();
+        assert!(doc.team_templates.is_empty());
+        doc.team_templates.push(ok.unwrap());
+        doc.revision = 1;
+        save_team_templates_document(&path, &doc).unwrap();
+        let reloaded = load_team_templates_document(&path).unwrap();
+        assert_eq!(reloaded.revision, 1);
+        assert_eq!(reloaded.team_templates.len(), 1);
+        assert_eq!(reloaded.team_templates[0].id, "general-nube");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

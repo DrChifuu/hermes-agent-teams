@@ -492,6 +492,31 @@ class TeamsDaemonClient:
     def validate_role(self, candidate: dict[str, Any], profile: str | None = None) -> dict[str, Any]:
         return self._request("POST", f"/api/v1/roles/validate{self._profile_query(profile)}", candidate)
 
+    def list_team_templates(self, profile: str | None = None) -> dict[str, Any]:
+        return self._request("GET", f"/api/v1/team-templates{self._profile_query(profile)}")
+
+    def upsert_team_template(
+        self, template_id: str, template: dict[str, Any], profile: str | None = None
+    ) -> dict[str, Any]:
+        return self._request(
+            "PUT",
+            f"/api/v1/team-templates/{urllib.parse.quote(template_id, safe='')}{self._profile_query(profile)}",
+            template,
+        )
+
+    def delete_team_template(self, template_id: str, profile: str | None = None) -> dict[str, Any]:
+        return self._request(
+            "DELETE",
+            f"/api/v1/team-templates/{urllib.parse.quote(template_id, safe='')}{self._profile_query(profile)}",
+        )
+
+    def validate_team_template(
+        self, candidate: dict[str, Any], profile: str | None = None
+    ) -> dict[str, Any]:
+        return self._request(
+            "POST", f"/api/v1/team-templates/validate{self._profile_query(profile)}", candidate
+        )
+
     def policy_filters(self) -> dict[str, Any]:
         res = self._request("GET", "/api/v1/policies")
         policies = res.get("policies")

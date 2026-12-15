@@ -67,6 +67,13 @@
     appliedSnapshot: null,
     appliedTeamId: null,
     appliedError: null,
+    teamTemplates: [],
+    teamTemplatesLoaded: false,
+    teamTemplatesError: null,
+    teamTemplatesRevision: null,
+    teamSelectedManually: false,
+    teamEditor: null,
+    confirmDeleteTeamId: null,
     selectedTemplateId: 'estandar',
     lastEditorKey: null,
     editor: null,
@@ -528,8 +535,27 @@
       state.health.error = { message: e && e.message ? e.message : String(e), status: e && e.status ? e.status : 0 };
     });
   }
+  function loadTeamTemplates() {
+    return request(apiBase() + '/api/v1/team-templates').then(function (d) {
+      if (!d || d.ok === false) throw new Error('Respuesta inválida de /api/v1/team-templates');
+      state.teamTemplates = Array.isArray(d.teamTemplates) ? d.teamTemplates : [];
+      state.teamTemplatesRevision = d.revision != null ? d.revision : null;
+      state.teamTemplatesLoaded = true;
+      state.teamTemplatesError = null;
+      if (!state.teamSelectedManually && state.teamTemplates.length > 0) {
+        state.selectedTemplateId = state.teamTemplates[0].id;
+      }
+    }).catch(function (e) {
+      state.teamTemplatesLoaded = true;
+      state.teamTemplatesError = {
+        code: e && e.code ? e.code : 'team_templates_load_failed',
+        message: e && e.message ? e.message : String(e),
+        status: e && e.status ? e.status : 0
+      };
+    });
+  }
   function loadAll() {
-    return Promise.all([loadRoles(true), loadCatalog(), loadSkills(), loadHealth(), loadNativeDrafts()]);
+    return Promise.all([loadRoles(true), loadTeamTemplates(), loadCatalog(), loadSkills(), loadHealth(), loadNativeDrafts()]);
   }
   function loadAgentTeamsPanel(force) {
     if (state.loading) return;
@@ -763,6 +789,8 @@
       html += renderLoadError();
     } else if (state.view === 'editor' && state.editor) {
       html += renderEditor();
+    } else if (state.view === 'team-editor' && state.teamEditor) {
+      html += renderTeamEditor();
     } else if (state.view === 'templates') {
       html += renderTemplates();
     } else if (state.view === 'applied') {
@@ -803,6 +831,8 @@
     var html = '<div class="atg-toolbar">';
     if (state.view === 'editor') {
       html += '<button type="button" class="atg-btn" data-atg="cancel-editor">← Volver a roles</button>';
+    } else if (state.view === 'team-editor') {
+      html += '<button type="button" class="atg-btn" data-atg="cancel-team-editor">← Volver a plantillas</button>';
     } else {
       var a = state.variant === 'A' || state.view === 'list' || state.view === 'review';
       html += '<div class="atg-tabs" role="tablist" aria-label="Vista de configuración de roles">' +
@@ -925,10 +955,34 @@
   }
 
   /* ── Vista B: plantillas de equipo ──────────────────────────────────── */
+  function findSavedTeamTemplate(id) {
+    return (state.teamTemplates || []).filter(function (t) { return t && t.id === id; })[0] || null;
+  }
   function selectedTeamTemplate() {
-    var found = TEAM_TEMPLATES[0];
-    TEAM_TEMPLATES.forEach(function (t) { if (t.id === state.selectedTemplateId) found = t; });
-    return found;
+    var saved = findSavedTeamTemplate(state.selectedTemplateId);
+    if (saved) return saved;
+    var builtin = TEAM_TEMPLATES.filter(function (t) { return t.id === state.selectedTemplateId; })[0];
+    if (builtin) return builtin;
+    return (state.teamTemplates && state.teamTemplates[0]) || TEAM_TEMPLATES[0];
+  }
+  function slugifyTeamId(text) {
+    return String(text || '').toLowerCase()
+      .normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+      .replace(/[^a-z0-9._-]+/g, '-')
+      .replace(/^[^a-z0-9]+|[^a-z0-9]+$/g, '')
+      .slice(0, 64);
+  }
+  function roleByIdMap() {
+    var map = {};
+    (state.roles || []).forEach(function (r) { if (r && r.id) map[r.id] = r; });
+    return map;
+  }
+  function slotKeyForBaseRole(baseRole) {
+    var b = String(baseRole || '').toLowerCase();
+    for (var i = 0; i < ROLE_SLOTS.length; i++) {
+      if (ROLE_SLOTS[i].baseRole === b) return ROLE_SLOTS[i].key;
+    }
+    return null;
   }
   function pickModelFor(providerIndex) {
     var providers = state.catalog.providers || [];
@@ -1063,53 +1117,139 @@
   }
   function renderTemplates() {
     var team = selectedTeamTemplate();
-    var desired = buildTeamDesired(team.id);
+    var isSaved = !!findSavedTeamTemplate(team.id);
     var entries = getRoleEntries();
+    var rMap = roleByIdMap();
     var html = '<div class="atg-view" id="atg-panel-b" role="tabpanel" aria-labelledby="atg-tab-b">';
     html += '<h2 class="atg-view-title" id="atg-templates-title" tabindex="-1">Plantillas de equipo</h2>';
     html += '<p class="atg-lead">Elige un conjunto nombrado → revisa diferencias por rol → aplica al borrador. Aplicar no guarda ni altera equipos activos.</p>';
-    html += '<div class="atg-b-layout"><div class="atg-tpl-list" role="group" aria-label="Plantillas de equipo">' +
-      '<h3>Plantillas</h3>';
+    html += '<div class="atg-b-layout"><div class="atg-tpl-list" role="group" aria-label="Plantillas de equipo">';
+    html += '<div class="atg-tpl-section-head"><h3>Plantillas guardadas</h3>' +
+      '<button type="button" class="atg-btn atg-btn-small atg-btn-primary" data-atg="new-team-template">' +
+      '+ Nueva plantilla de equipo</button></div>';
+    if (state.teamTemplatesError) {
+      html += '<p class="atg-note" style="color:var(--warning)">No se pudieron cargar las plantillas guardadas (' + esc(state.teamTemplatesError.code || 'error') + ').</p>';
+    } else if (!state.teamTemplates.length) {
+      html += '<p class="atg-note">Aún no hay plantillas de equipo guardadas. Crea una para agrupar tus roles.</p>';
+    } else {
+      state.teamTemplates.forEach(function (t) {
+        var active = t.id === team.id;
+        var count = Array.isArray(t.roleTemplateIds) ? t.roleTemplateIds.length : 0;
+        html += '<button type="button" class="atg-tpl-btn' + (active ? ' is-active' : '') + '" data-atg="select-template" data-id="' + esc(t.id) + '" aria-pressed="' + (active ? 'true' : 'false') + '">' +
+          '<span>' + esc(t.name) + (active ? ' ✓' : '') + ' <em class="atg-tpl-count">(' + count + ' roles)</em></span>' +
+          '<small>' + esc(t.description || t.id) + '</small></button>';
+      });
+    }
+    html += '<h3 style="margin-top:14px">Plantillas integradas</h3>';
     TEAM_TEMPLATES.forEach(function (t) {
-      var active = t.id === team.id;
+      var active = !isSaved && t.id === team.id;
       html += '<button type="button" class="atg-tpl-btn' + (active ? ' is-active' : '') + '" data-atg="select-template" data-id="' + esc(t.id) + '" aria-pressed="' + (active ? 'true' : 'false') + '">' +
         '<span>' + esc(t.name) + (active ? ' ✓' : '') + '</span><small>' + esc(t.desc) + '</small></button>';
     });
     html += '<p class="atg-note">Ejemplo de catálogo vivo: ' + (state.catalog.loaded && !state.catalog.error ? 'modelos y skills actuales' : 'catálogo no disponible') + '.</p></div>';
-    html += '<div class="atg-preview" role="region" aria-label="Vista previa de diferencias">' +
-      '<h3>Vista previa · diferencias por rol · «' + esc(team.name) + '»</h3>';
-    if (state.catalog.error || !state.catalog.loaded) {
-      html += '<div class="atg-banner is-error"><div class="atg-banner-text">No se pueden calcular diferencias sin el catálogo de modelos vigente. Reintenta con «Actualizar catálogo».</div></div>';
+
+    html += '<div class="atg-preview" role="region" aria-label="Vista previa de plantilla">';
+    if (isSaved) {
+      var roleIds = Array.isArray(team.roleTemplateIds) ? team.roleTemplateIds : [];
+      var missingIds = [];
+      var baseCounts = {};
+      var hasManual = false;
+      var anyChange = false;
+      var rows = '';
+      roleIds.forEach(function (rid) {
+        var r = rMap[rid];
+        if (!r) {
+          missingIds.push(rid);
+          rows += '<div class="atg-preview-row is-missing">' +
+            '<div><strong>' + esc(rid) + '</strong> <span class="atg-badge-missing">Rol faltante en /api/v1/roles</span></div>' +
+            '<div class="atg-note">Edita la plantilla para quitar o reemplazar este ID antes de aplicarla.</div></div>';
+          return;
+        }
+        var br = String(r.baseRole || 'engineer').toLowerCase();
+        baseCounts[br] = (baseCounts[br] || 0) + 1;
+        var slotKey = slotKeyForBaseRole(br);
+        var draftKey = slotKey || r.id;
+        var isManual = !!state.overrides[draftKey];
+        if (isManual) hasManual = true;
+        var entry = entries.filter(function (e) { return e.key === draftKey; })[0];
+        var eff = entry ? getEffective(entry) : null;
+        var different = !isManual && (!eff || eff.source === 'captain' || !eff.role || !sameRoleConfig(eff.role, r));
+        if (different) anyChange = true;
+        var cls = isManual ? ' is-manual' : (different ? ' is-change' : '');
+        var routeStr = (r.provider || 'hereda') + (r.model ? ' / ' + r.model : '');
+        var skillsCount = Array.isArray(r.skills) ? r.skills.length : 0;
+        rows += '<div class="atg-preview-row' + cls + '">' +
+          '<div><strong>' + esc(r.name || r.id) + '</strong> <span class="atg-team-role-meta">(' + esc(r.id) + ' · ' + esc(br) + ' · ' + esc(r.toolPolicy || 'coding') + ')</span>' +
+          (slotKey ? '' : ' <span class="atg-badge-custom">rol adicional</span>') + '</div>' +
+          '<div class="atg-note">' + esc(routeStr) + ' · esfuerzo: ' + esc(effortLabel(r.reasoningEffort || 'inherit')) + (skillsCount ? ' · ' + skillsCount + ' skills' : '') + '</div>';
+        if (isManual) {
+          rows += '<div class="atg-change-tag" style="color:var(--warning);border-color:var(--warning)">⚠ Excepción manual · se conserva</div>';
+        } else if (different) {
+          rows += '<div class="atg-change-tag is-change">se aplicará</div>';
+        } else {
+          rows += '<div class="atg-change-tag is-same">sin cambio</div>';
+        }
+        rows += '</div>';
+      });
+      var dupBases = Object.keys(baseCounts).filter(function (k) { return baseCounts[k] > 1; });
+      html += '<div class="atg-tpl-section-head"><h3>Vista previa: ' + esc(team.name) + ' <span class="atg-team-role-meta">(' + esc(team.id) + ')</span></h3></div>';
+      if (team.description) html += '<p class="atg-note">' + esc(team.description) + '</p>';
+      if (missingIds.length) {
+        html += '<div class="atg-banner is-error" role="alert"><div class="atg-banner-text">Faltan ' + missingIds.length + ' rol(es) en el almacén (' + esc(missingIds.join(', ')) + '). Fail-closed: corrige la plantilla antes de aplicarla.</div></div>';
+      }
+      if (dupBases.length) {
+        html += '<div class="atg-banner is-warn"><div class="atg-banner-text">Aviso: hay roles base repetidos (' + esc(dupBases.join(', ')) + ').</div></div>';
+      }
+      if (hasManual) {
+        html += '<div class="atg-banner is-warn"><div class="atg-banner-text">⚠ Excepción manual (override puntual): se conserva; no se pisa ni se guarda en la plantilla.</div></div>';
+      }
+      if (state.confirmDeleteTeamId === team.id) {
+        html += '<div class="atg-banner is-error" role="alert"><div class="atg-banner-text">¿Eliminar la plantilla de equipo «' + esc(team.name) + '»? Los roles individuales no se borran.</div>' +
+          '<div class="atg-banner-actions"><button type="button" class="atg-btn atg-btn-small atg-btn-danger" data-atg="confirm-delete-team" data-id="' + esc(team.id) + '">Sí, eliminar</button>' +
+          '<button type="button" class="atg-btn atg-btn-small" data-atg="cancel-delete-team">No</button></div></div>';
+      }
+      html += '<div class="atg-preview-rows">' + rows + '</div>';
+      html += '<div class="atg-preview-actions">' +
+        '<button type="button" class="atg-btn atg-btn-primary" data-atg="apply-template"' + ((missingIds.length || !roleIds.length || state.catalog.error || !state.catalog.loaded) ? ' disabled' : '') + '>Aplicar al borrador</button>' +
+        '<button type="button" class="atg-btn atg-btn-accent" data-atg="edit-team-template" data-id="' + esc(team.id) + '">Editar plantilla</button>' +
+        '<button type="button" class="atg-btn atg-btn-danger" data-atg="delete-team-template" data-id="' + esc(team.id) + '">Eliminar plantilla</button>' +
+        '<button type="button" class="atg-btn" data-atg="back-list">Volver sin cambios</button>' +
+        '</div></div></div>';
+      html += '</div>';
+      return html;
     }
-    var anyChange = false;
-    var hasManual = false;
+
+    var desired = buildTeamDesired(team.id);
+    html += '<h3>Vista previa: ' + esc(team.name) + '</h3>';
+    var hasManualB = false;
+    var anyChangeB = false;
     var firstKey = null;
-    var rows = '';
+    var rowsB = '';
     entries.forEach(function (entry) {
-      var info = previewInfo(entry, desired, team);
-      if (info.state === 'manual') hasManual = true;
-      if (info.state === 'change') { anyChange = true; if (!firstKey) firstKey = entry.key; }
+      var info = describePreviewRow(entry, team, desired);
+      if (info.state === 'manual') hasManualB = true;
+      if (info.state === 'change') { anyChangeB = true; if (!firstKey) firstKey = entry.key; }
       if (info.state === 'manual' && !firstKey) firstKey = entry.key;
       var cls = info.state === 'change' ? ' is-change' : (info.state === 'manual' ? ' is-manual' : '');
-      rows += '<div class="atg-preview-row' + cls + '" data-preview-key="' + esc(entry.key) + '">' +
+      rowsB += '<div class="atg-preview-row' + cls + '" data-preview-key="' + esc(entry.key) + '">' +
         '<div><strong>' + esc(entry.label) + '</strong> · ' + esc(info.route.main) + ' · ' + esc(info.route.effort) + '</div>';
       if (info.state === 'manual') {
-        rows += '<div class="atg-change-tag" style="color:var(--warning);border-color:var(--warning)">⚠ Excepción manual (override puntual) · se conserva</div>' +
+        rowsB += '<div class="atg-change-tag" style="color:var(--warning);border-color:var(--warning)">⚠ Excepción manual (override puntual) · se conserva</div>' +
           '<div class="atg-origin is-amber">' + esc(info.origin) + ': se conserva; no se pisa ni se guarda en la plantilla.</div>';
       } else if (info.state === 'change') {
-        rows += '<div class="atg-change-tag is-change">cambia</div><div class="atg-note">' + esc(info.origin) + '</div>';
+        rowsB += '<div class="atg-change-tag is-change">cambia</div><div class="atg-note">' + esc(info.origin) + '</div>';
       } else {
-        rows += '<div class="atg-change-tag is-same">sin cambio</div><div class="atg-note">' + esc(info.origin) + '</div>';
+        rowsB += '<div class="atg-change-tag is-same">sin cambio</div><div class="atg-note">' + esc(info.origin) + '</div>';
       }
-      rows += '</div>';
+      rowsB += '</div>';
     });
-    if (hasManual) {
+    if (hasManualB) {
       html += '<div class="atg-banner is-warn"><div class="atg-banner-text">⚠ Excepción manual (override puntual): se conserva; no se pisa ni se guarda en la plantilla.</div></div>';
     }
-    html += '<div class="atg-preview-rows">' + rows + '</div>';
-    html += '<p class="atg-note">Lo que cambia se marca en azul; el override puntual (Manual) se muestra y no se sobrescribe. ' + (anyChange ? '' : 'El borrador ya coincide con esta plantilla.') + '</p>';
+    html += '<div class="atg-preview-rows">' + rowsB + '</div>';
+    html += '<p class="atg-note">Lo que cambia se marca en azul; el override puntual (Manual) se muestra y no se sobrescribe. ' + (anyChangeB ? '' : 'El borrador ya coincide con esta plantilla.') + '</p>';
     html += '<div class="atg-preview-actions">' +
-      '<button type="button" class="atg-btn atg-btn-primary" data-atg="apply-template"' + ((state.catalog.error || !state.catalog.loaded || !anyChange) ? ' disabled' : '') + '>Aplicar al borrador</button>' +
+      '<button type="button" class="atg-btn atg-btn-primary" data-atg="apply-template"' + ((state.catalog.error || !state.catalog.loaded || !anyChangeB) ? ' disabled' : '') + '>Aplicar al borrador</button>' +
       '<button type="button" class="atg-btn atg-btn-accent" data-atg="edit-template-role" data-key="' + esc(firstKey || (entries[0] ? entries[0].key : '')) + '">Editar con el editor de rol</button>' +
       '<button type="button" class="atg-btn" data-atg="back-list">Volver sin cambios</button>' +
       '</div></div></div>';
@@ -1117,9 +1257,153 @@
     html += '</div>';
     return html;
   }
+  function openTeamEditor(teamId) {
+    var existing = teamId ? findSavedTeamTemplate(teamId) : null;
+    state.confirmDeleteTeamId = null;
+    state.teamEditor = {
+      isNew: !existing,
+      id: existing ? existing.id : '',
+      idDirty: !!existing,
+      name: existing ? (existing.name || '') : '',
+      description: existing ? (existing.description || '') : '',
+      roleTemplateIds: existing && Array.isArray(existing.roleTemplateIds) ? existing.roleTemplateIds.slice() : [],
+      revision: existing && existing.revision != null ? existing.revision : null,
+      errors: [],
+      saveError: null
+    };
+    state.view = 'team-editor';
+    state.variant = 'B';
+    state.banner = null;
+    state.pendingFocus = '#atg-team-name';
+    render();
+    announce(existing ? 'Editando plantilla de equipo «' + existing.name + '».' : 'Nueva plantilla de equipo.');
+  }
+  function renderTeamEditor() {
+    var te = state.teamEditor;
+    var selectedSet = {};
+    te.roleTemplateIds.forEach(function (id) { selectedSet[id] = true; });
+    var baseCounts = {};
+    (state.roles || []).forEach(function (r) {
+      if (selectedSet[r.id]) {
+        var b = String(r.baseRole || 'engineer').toLowerCase();
+        baseCounts[b] = (baseCounts[b] || 0) + 1;
+      }
+    });
+    var dupBases = Object.keys(baseCounts).filter(function (k) { return baseCounts[k] > 1; });
+    var html = '<div class="atg-view" id="atg-team-editor-view">';
+    html += '<h2 class="atg-view-title" tabindex="-1">' + (te.isNew ? 'Nueva plantilla de equipo' : 'Editar plantilla de equipo: ' + esc(te.name || te.id)) + '</h2>';
+    if (te.saveError) {
+      html += '<div class="atg-banner is-error" role="alert"><div class="atg-banner-text">' + esc(te.saveError) + '</div></div>';
+    }
+    if (te.errors && te.errors.length) {
+      html += '<div class="atg-banner is-error" role="alert"><div class="atg-banner-text">' +
+        te.errors.map(function (e) { return esc((e.field ? e.field + ': ' : '') + (e.message || e.code)); }).join(' · ') +
+        '</div></div>';
+    }
+    html += '<div class="atg-form-grid">';
+    html += '<div class="atg-field"><label for="atg-team-name">Nombre</label>' +
+      '<input id="atg-team-name" class="atg-input" type="text" data-atg="team-name" maxlength="80" placeholder="Ej. General Nube" value="' + esc(te.name) + '"></div>';
+    html += '<div class="atg-field"><label for="atg-team-id">ID estable</label>' +
+      '<input id="atg-team-id" class="atg-input" type="text" data-atg="team-id" maxlength="64" placeholder="general-nube" value="' + esc(te.id) + '"' + (te.isNew ? '' : ' readonly') + '>' +
+      '<small class="atg-note">Solo minúsculas, números, ".", "_" o "-" (2..64 caracteres).</small></div>';
+    html += '<div class="atg-field" style="grid-column:1/-1"><label for="atg-team-desc">Descripción</label>' +
+      '<input id="atg-team-desc" class="atg-input" type="text" data-atg="team-desc" maxlength="400" placeholder="Descripción breve del equipo" value="' + esc(te.description) + '"></div>';
+    html += '</div>';
+    html += '<div class="atg-field" style="margin-top:12px"><label>Roles incluidos (' + te.roleTemplateIds.length + ' seleccionados)</label>';
+    if (!te.roleTemplateIds.length) {
+      html += '<p class="atg-note" style="color:var(--warning)">Selecciona al menos 1 rol guardado.</p>';
+    }
+    if (dupBases.length) {
+      html += '<div class="atg-banner is-warn"><div class="atg-banner-text">Aviso: hay roles base duplicados (' + esc(dupBases.join(', ')) + ').</div></div>';
+    }
+    html += '<div class="atg-team-checklist">';
+    if (!state.roles || !state.roles.length) {
+      html += '<p class="atg-note">No hay roles guardados en /api/v1/roles. Crea primero tus roles.</p>';
+    } else {
+      state.roles.forEach(function (r) {
+        var checked = !!selectedSet[r.id];
+        var routeStr = (r.provider || 'hereda') + (r.model ? ' / ' + r.model : '');
+        html += '<label class="atg-team-check-item' + (checked ? ' is-checked' : '') + '">' +
+          '<input type="checkbox" data-atg="toggle-team-role" data-role-id="' + esc(r.id) + '"' + (checked ? ' checked' : '') + '>' +
+          '<span><strong>' + esc(r.name || r.id) + '</strong> <em class="atg-team-role-meta">(' + esc(r.id) + ' · ' + esc(r.baseRole || 'engineer') + ' · ' + esc(r.toolPolicy || 'coding') + ')</em><br><small>' + esc(routeStr) + '</small></span></label>';
+      });
+    }
+    html += '</div></div>';
+    html += '<div class="atg-preview-actions" style="margin-top:14px">' +
+      '<button type="button" class="atg-btn atg-btn-primary" data-atg="save-team-template"' + (state.saving ? ' disabled' : '') + '>' + (state.saving ? 'Guardando…' : 'Guardar plantilla de equipo') + '</button>' +
+      '<button type="button" class="atg-btn" data-atg="cancel-team-editor">Cancelar</button>' +
+      '</div></div>';
+    return html;
+  }
+  function saveTeamEditor() {
+    var te = state.teamEditor;
+    if (!te || state.saving) return;
+    var payload = {
+      id: String(te.id || '').trim(),
+      name: String(te.name || '').trim(),
+      description: String(te.description || '').trim(),
+      roleTemplateIds: te.roleTemplateIds.slice()
+    };
+    if (te.revision != null) payload.revision = te.revision;
+    state.saving = true;
+    te.errors = [];
+    te.saveError = null;
+    render();
+    request(apiBase() + '/api/v1/team-templates/validate', { method: 'POST', body: payload }).then(function (v) {
+      if (!v || v.ok === false) {
+        state.saving = false;
+        te.errors = (v && Array.isArray(v.errors)) ? v.errors : [{ message: 'Validación fallida.' }];
+        render();
+        return;
+      }
+      return request(apiBase() + '/api/v1/team-templates/' + encodeURIComponent(payload.id), {
+        method: 'PUT',
+        body: payload
+      }).then(function () {
+        return loadTeamTemplates().then(function () {
+          state.saving = false;
+          state.selectedTemplateId = payload.id;
+          state.teamSelectedManually = true;
+          state.teamEditor = null;
+          state.view = 'templates';
+          state.variant = 'B';
+          state.banner = { type: 'info', message: 'Plantilla de equipo «' + payload.name + '» guardada.' };
+          state.pendingFocus = '#atg-templates-title';
+          render();
+          announce(state.banner.message);
+        });
+      });
+    }).catch(function (e) {
+      state.saving = false;
+      te.saveError = (e && e.message) ? e.message : String(e);
+      render();
+    });
+  }
+  function deleteSavedTeamTemplate(id) {
+    if (!id || state.saving) return;
+    state.saving = true;
+    render();
+    request(apiBase() + '/api/v1/team-templates/' + encodeURIComponent(id), { method: 'DELETE' }).then(function () {
+      return loadTeamTemplates().then(function () {
+        state.saving = false;
+        state.confirmDeleteTeamId = null;
+        if (state.selectedTemplateId === id) {
+          state.selectedTemplateId = (state.teamTemplates[0] && state.teamTemplates[0].id) || TEAM_TEMPLATES[0].id;
+        }
+        state.banner = { type: 'info', message: 'Plantilla de equipo eliminada.' };
+        render();
+        announce(state.banner.message);
+      });
+    }).catch(function (e) {
+      state.saving = false;
+      state.confirmDeleteTeamId = null;
+      state.banner = { type: 'error', message: 'Error al eliminar plantilla: ' + ((e && e.message) || String(e)) };
+      render();
+    });
+  }
   function applySelectedTemplate() {
     var team = selectedTeamTemplate();
-    var desired = buildTeamDesired(team.id);
+    var isSaved = !!findSavedTeamTemplate(team.id);
     var entries = getRoleEntries();
     if (state.catalog.error || !state.catalog.loaded) {
       state.banner = { type: 'error', message: 'No se puede aplicar la plantilla sin catálogo de modelos vigente.' };
@@ -1132,18 +1416,38 @@
       pendingTemplates: Object.assign({}, state.pendingTemplates)
     };
     var changed = 0;
-    entries.forEach(function (entry) {
-      if (state.overrides[entry.key]) return;
-      var d = desired[entry.key];
-      if (!d || d.unchanged || !d.role) return;
-      var eff = getEffective(entry);
-      var currentRole = eff.role;
-      var different = eff.source === 'captain' || !currentRole || !sameRoleConfig(currentRole, d.role);
-      if (!different) return;
-      state.pendingTemplates[entry.key] = { teamName: team.name, role: d.role };
-      delete state.inheritFlags[entry.key];
-      changed++;
-    });
+    if (isSaved) {
+      var rMap = roleByIdMap();
+      var roleIds = Array.isArray(team.roleTemplateIds) ? team.roleTemplateIds : [];
+      var missing = roleIds.filter(function (rid) { return !rMap[rid]; });
+      if (missing.length) {
+        state.banner = { type: 'error', message: 'Fail-closed: faltan roles en el almacén (' + missing.join(', ') + ').' };
+        render();
+        return;
+      }
+      roleIds.forEach(function (rid) {
+        var r = rMap[rid];
+        var key = slotKeyForBaseRole(r.baseRole) || r.id;
+        if (state.overrides[key]) return;
+        state.pendingTemplates[key] = { teamName: team.name, role: r };
+        delete state.inheritFlags[key];
+        changed++;
+      });
+    } else {
+      var desired = buildTeamDesired(team.id);
+      entries.forEach(function (entry) {
+        if (state.overrides[entry.key]) return;
+        var d = desired[entry.key];
+        if (!d || d.unchanged || !d.role) return;
+        var eff = getEffective(entry);
+        var currentRole = eff.role;
+        var different = eff.source === 'captain' || !currentRole || !sameRoleConfig(currentRole, d.role);
+        if (!different) return;
+        state.pendingTemplates[entry.key] = { teamName: team.name, role: d.role };
+        delete state.inheritFlags[entry.key];
+        changed++;
+      });
+    }
     state.appliedTeamId = team.id;
     state.appliedError = null;
     state.view = 'applied';
@@ -1154,7 +1458,7 @@
   }
   function renderApplied() {
     var entries = getRoleEntries();
-    var team = TEAM_TEMPLATES.filter(function (t) { return t.id === state.appliedTeamId; })[0];
+    var team = findSavedTeamTemplate(state.appliedTeamId) || TEAM_TEMPLATES.filter(function (t) { return t.id === state.appliedTeamId; })[0];
     var teamName = team ? team.name : 'plantilla';
     var html = '<div class="atg-view" id="atg-applied-view">';
     html += '<h2 class="atg-view-title" id="atg-applied-title" tabindex="-1">Borrador actualizado (sin guardar)</h2>';
@@ -2205,6 +2509,8 @@
     if (act === 'review') { state.view = 'review'; state.variant = 'A'; state.banner = null; state.pendingFocus = '#atg-review-title'; render(); announce('Revisión de plan abierta.'); return; }
     if (act === 'select-template') {
       state.selectedTemplateId = btn.getAttribute('data-id') || 'estandar';
+      state.teamSelectedManually = true;
+      state.confirmDeleteTeamId = null;
       state.view = 'templates';
       state.pendingFocus = '[data-atg="select-template"][data-id="' + state.selectedTemplateId + '"]';
       render();
@@ -2212,6 +2518,13 @@
       return;
     }
     if (act === 'apply-template') { applySelectedTemplate(); return; }
+    if (act === 'new-team-template') { openTeamEditor(null); return; }
+    if (act === 'edit-team-template') { openTeamEditor(btn.getAttribute('data-id')); return; }
+    if (act === 'delete-team-template') { state.confirmDeleteTeamId = btn.getAttribute('data-id'); render(); return; }
+    if (act === 'cancel-delete-team') { state.confirmDeleteTeamId = null; render(); return; }
+    if (act === 'confirm-delete-team') { deleteSavedTeamTemplate(btn.getAttribute('data-id')); return; }
+    if (act === 'cancel-team-editor') { state.teamEditor = null; state.view = 'templates'; state.variant = 'B'; state.pendingFocus = '#atg-templates-title'; render(); return; }
+    if (act === 'save-team-template') { saveTeamEditor(); return; }
     if (act === 'edit-template-role') { openEditor(btn.getAttribute('data-key')); return; }
     if (act === 'cancel-applied') {
       if (state.appliedSnapshot) {
@@ -2358,6 +2671,23 @@
     var t = ev.target;
     if (!t || !t.getAttribute) return;
     var act = t.getAttribute('data-atg');
+    var te = state.teamEditor;
+    if (te && (act === 'team-name' || act === 'team-id' || act === 'team-desc')) {
+      if (act === 'team-name') {
+        te.name = t.value;
+        if (te.isNew && !te.idDirty) {
+          te.id = slugifyTeamId(te.name);
+          var idEl = document.getElementById('atg-team-id');
+          if (idEl) idEl.value = te.id;
+        }
+      } else if (act === 'team-id') {
+        te.id = t.value;
+        te.idDirty = true;
+      } else if (act === 'team-desc') {
+        te.description = t.value;
+      }
+      return;
+    }
     var ed = state.editor;
     if (!ed) return;
     if (act === 'model-search') {
@@ -2378,6 +2708,17 @@
     var t = ev.target;
     if (!t || !t.getAttribute) return;
     var act = t.getAttribute('data-atg');
+    var te = state.teamEditor;
+    if (te && act === 'toggle-team-role') {
+      var rid = t.getAttribute('data-role-id');
+      if (rid) {
+        var idx = te.roleTemplateIds.indexOf(rid);
+        if (t.checked && idx < 0) te.roleTemplateIds.push(rid);
+        if (!t.checked && idx >= 0) te.roleTemplateIds.splice(idx, 1);
+        render();
+      }
+      return;
+    }
     var ed = state.editor;
     if (!ed) return;
     if (act === 'tool-policy') {

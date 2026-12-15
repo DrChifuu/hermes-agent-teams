@@ -719,8 +719,35 @@ def require_captain_route(route: Mapping[str, Any] | None, *, needed_for: str = 
 # -------------------------------------------------------------- live catalogs
 
 
-def fetch_live_models(base_url: str | None = None, timeout: float = 1.5) -> dict[str, Any]:
+import threading as _threading
+import time as _time
+
+_LIVE_CATALOG_CACHE_LOCK = _threading.Lock()
+_LIVE_MODELS_CACHE: dict[tuple[str, int], tuple[float, dict[str, Any]]] = {}
+_LIVE_SKILLS_CACHE: dict[tuple[str, int], tuple[float, dict[str, Any]]] = {}
+_LIVE_CATALOG_CACHE_TTL = 30.0
+
+
+def clear_live_catalog_caches() -> None:
+    with _LIVE_CATALOG_CACHE_LOCK:
+        _LIVE_MODELS_CACHE.clear()
+        _LIVE_SKILLS_CACHE.clear()
+
+
+def fetch_live_models(
+    base_url: str | None = None,
+    timeout: float = 10.0,
+    *,
+    force_refresh: bool = False,
+) -> dict[str, Any]:
     base = (base_url or os.environ.get("HERMES_WEBUI_URL") or DEFAULT_WEBUI_URL).rstrip("/")
+    cache_key = (base, id(urllib.request.urlopen))
+    now = _time.monotonic()
+    if not force_refresh:
+        with _LIVE_CATALOG_CACHE_LOCK:
+            cached = _LIVE_MODELS_CACHE.get(cache_key)
+            if cached is not None and (now - cached[0]) < _LIVE_CATALOG_CACHE_TTL:
+                return cached[1]
     req = urllib.request.Request(
         f"{base}/api/models?freshness=session_visit&include_hidden=1", method="GET"
     )
@@ -733,11 +760,25 @@ def fetch_live_models(base_url: str | None = None, timeout: float = 1.5) -> dict
         ) from exc
     if not isinstance(payload, dict):
         raise RoleResolutionError("catalog_unavailable", "model catalog response is not an object")
+    with _LIVE_CATALOG_CACHE_LOCK:
+        _LIVE_MODELS_CACHE[cache_key] = (_time.monotonic(), payload)
     return payload
 
 
-def fetch_live_skills(base_url: str | None = None, timeout: float = 1.5) -> dict[str, Any]:
+def fetch_live_skills(
+    base_url: str | None = None,
+    timeout: float = 10.0,
+    *,
+    force_refresh: bool = False,
+) -> dict[str, Any]:
     base = (base_url or os.environ.get("HERMES_WEBUI_URL") or DEFAULT_WEBUI_URL).rstrip("/")
+    cache_key = (base, id(urllib.request.urlopen))
+    now = _time.monotonic()
+    if not force_refresh:
+        with _LIVE_CATALOG_CACHE_LOCK:
+            cached = _LIVE_SKILLS_CACHE.get(cache_key)
+            if cached is not None and (now - cached[0]) < _LIVE_CATALOG_CACHE_TTL:
+                return cached[1]
     req = urllib.request.Request(f"{base}/api/skills", method="GET")
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
@@ -748,7 +789,10 @@ def fetch_live_skills(base_url: str | None = None, timeout: float = 1.5) -> dict
         ) from exc
     if not isinstance(payload, (dict, list)):
         raise RoleResolutionError("skills_catalog_unavailable", "skills catalog response is invalid")
-    return payload if isinstance(payload, dict) else {"skills": payload}
+    result = payload if isinstance(payload, dict) else {"skills": payload}
+    with _LIVE_CATALOG_CACHE_LOCK:
+        _LIVE_SKILLS_CACHE[cache_key] = (_time.monotonic(), result)
+    return result
 
 
 # ------------------------------------------------------------------ profiles
@@ -795,3 +839,65 @@ def role_template_error_from_response(payload: Mapping[str, Any], role_id: str) 
             "role_template_not_found", f"role_template_not_found: {role_id}", {"roleTemplateId": role_id}
         )
     return RoleResolutionError(code, message, {"roleTemplateId": role_id})
+
+
+def resolve_team_template(
+    client: Any,
+    team_template_id: str,
+    *,
+    profile: str | None = None,
+) -> dict[str, Any]:
+    """Resolve a saved team template fail-closed against /api/v1/team-templates and /api/v1/roles."""
+    tid = _clean(team_template_id)
+    if not tid:
+        raise RoleResolutionError(
+            "invalid_team_template_id",
+            "teamTemplateId must be a non-empty string",
+        )
+    tt_res = client.list_team_templates(profile=profile)
+    if not isinstance(tt_res, Mapping) or tt_res.get("ok") is False:
+        raise RoleResolutionError(
+            str((tt_res or {}).get("code") or "team_templates_unavailable"),
+            str((tt_res or {}).get("error") or "failed to fetch /api/v1/team-templates"),
+        )
+    templates = tt_res.get("teamTemplates") or []
+    tpl = next((t for t in templates if isinstance(t, Mapping) and t.get("id") == tid), None)
+    if tpl is None:
+        raise RoleResolutionError(
+            "team_template_not_found",
+            f"team template '{tid}' not found in /api/v1/team-templates",
+        )
+    roles_res = client.list_roles(profile=profile)
+    if not isinstance(roles_res, Mapping) or roles_res.get("ok") is False:
+        raise RoleResolutionError(
+            str((roles_res or {}).get("code") or "roles_unavailable"),
+            str((roles_res or {}).get("error") or "failed to fetch /api/v1/roles"),
+        )
+    roles_by_id = {
+        str(r.get("id")): r
+        for r in (roles_res.get("roles") or [])
+        if isinstance(r, Mapping) and r.get("id") and r.get("enabled", True) is not False
+    }
+    role_ids = list(tpl.get("roleTemplateIds") or [])
+    if not role_ids:
+        raise RoleResolutionError(
+            "empty_team_template",
+            f"team template '{tid}' has no roleTemplateIds",
+        )
+    missing = [rid for rid in role_ids if rid not in roles_by_id]
+    if missing:
+        raise RoleResolutionError(
+            "role_template_not_found",
+            f"team template '{tid}' references missing or disabled roles: {missing}",
+            details={"teamTemplateId": tid, "missingIds": missing},
+        )
+    resolved_roles = [roles_by_id[rid] for rid in role_ids]
+    members = [
+        {
+            "name": str(r["id"]),
+            "role": str(r.get("baseRole") or "worker"),
+            "roleTemplateId": str(r["id"]),
+        }
+        for r in resolved_roles
+    ]
+    return {"teamTemplate": dict(tpl), "roles": resolved_roles, "members": members}
