@@ -33,6 +33,10 @@ pub struct ProfileMemberSeed {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub execution_prompt: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub role_template_id: Option<String>,
+    #[serde(default)]
+    pub skills: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_policy: Option<String>,
 }
 

@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 from typing import Any
 
+from . import roles as role_engine
 from .client import TeamsDaemonClient
 from .prompts import CAPTAIN_PROTOCOL_SECTION, MAX_PROMPT_CHARS, slash_activation_directive
 from .schemas import MEMBER_TOOL_SET, TOOL_SCHEMAS
@@ -82,29 +83,36 @@ def _lookup_session_model_from_db(session_id: str) -> tuple[str | None, str | No
     return (None, None)
 
 
+def _resolve_captain_route_info(
+    kwargs: dict[str, Any],
+    *,
+    bridge: SubagentBridge | None = None,
+    session_id: str = "",
+) -> dict[str, Any]:
+    """Resolve the Captain route immediately before staging/dispatching (PLAN.md §6).
+
+    Read-only: live WebUI session -> in-memory parent agent -> state.db (provider/model
+    only; effort is never invented). Never mutates the Captain session.
+    """
+    parent = kwargs.get("parent_agent")
+    if parent is None and bridge is not None:
+        parent = bridge.get_captain_agent(session_id)
+    hermes_home = os.environ.get("HERMES_HOME") or os.path.expanduser("~/.hermes")
+    return role_engine.resolve_captain_route(
+        session_id=session_id,
+        parent_agent=parent,
+        hermes_home=hermes_home,
+    )
+
+
 def _resolve_captain_route(
     kwargs: dict[str, Any],
     *,
     bridge: SubagentBridge | None = None,
     session_id: str = "",
 ) -> tuple[str | None, str | None, str | None]:
-    parent = kwargs.get("parent_agent")
-    if parent is None and bridge is not None:
-        parent = bridge.get_captain_agent(session_id)
-    provider = getattr(parent, "provider", None) or getattr(parent, "api_provider", None) if parent is not None else None
-    model = getattr(parent, "model", None) if parent is not None else None
-    effort = getattr(parent, "reasoning_effort", None) if parent is not None else None
-    if not model and session_id:
-        db_prov, db_model = _lookup_session_model_from_db(session_id)
-        if not provider and db_prov:
-            provider = db_prov
-        if not model and db_model:
-            model = db_model
-    return (
-        str(provider) if provider else None,
-        str(model) if model else None,
-        str(effort) if effort else None,
-    )
+    info = _resolve_captain_route_info(kwargs, bridge=bridge, session_id=session_id)
+    return (info.get("provider"), info.get("model"), info.get("reasoningEffort"))
 
 
 def register(ctx: Any) -> None:

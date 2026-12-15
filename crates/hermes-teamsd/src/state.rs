@@ -175,6 +175,8 @@ struct InnerState {
     /// Explicit durable queue file. `None` means "no durable queue" (unit tests) and disables
     /// every persistence effect instead of silently succeeding (t40/LEASE-PERSIST-FAILURE).
     queue_path: Option<PathBuf>,
+    /// Hermes home that owns this daemon (profile-scoped role templates live under it).
+    hermes_home: PathBuf,
 
     /// When enabled, new teams default to `approval: "automatic"` and `toolPolicy: "full"`.
     full_access: AtomicBool,
@@ -203,6 +205,7 @@ impl AppState {
     pub fn new(auth_mode: AuthMode, default_workspace: PathBuf, config: TeamsConfig) -> Self {
         let (events_tx, _) = broadcast::channel(256);
         let (directive_tx, _) = watch::channel(0u64);
+        let hermes_home = Self::resolve_hermes_home();
         let mut known = vec![default_workspace.clone()];
         for ws in Self::load_seed_workspaces() {
             if ws.is_dir() && !known.iter().any(|p| p == &ws) {
@@ -230,10 +233,39 @@ impl AppState {
             known_workspaces: Mutex::new(known),
             activity: Mutex::new(ActivityStore::default()),
             queue_path: Self::directive_queue_path(),
+            hermes_home,
 
             full_access: AtomicBool::new(Self::load_full_access()),
             queue_load_error,
         }))
+    }
+
+    fn resolve_hermes_home() -> PathBuf {
+        std::env::var("HERMES_HOME")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var("HOME")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|h| PathBuf::from(h).join(".hermes"))
+            })
+            .unwrap_or_else(|| PathBuf::from(".hermes"))
+    }
+
+    /// Hermes home owning this daemon (used for profile-scoped role templates).
+    #[must_use]
+    pub fn hermes_home(&self) -> &Path {
+        &self.0.hermes_home
+    }
+
+    /// Resolve an owner-declared or built-in tool policy id, fail-closed.
+    pub fn resolve_policy_id(
+        &self,
+        id: &str,
+    ) -> hermes_teams_core::Result<hermes_teams_core::types::MemberToolFilter> {
+        self.0.config.resolve_policy_id(id)
     }
 
     /// Test constructor with an explicit durable queue file, so persistence failures can be
@@ -244,6 +276,34 @@ impl AppState {
         default_workspace: PathBuf,
         config: TeamsConfig,
         queue_path: Option<PathBuf>,
+    ) -> Self {
+        Self::new_with_paths(
+            auth_mode,
+            default_workspace,
+            config,
+            queue_path,
+            Self::resolve_hermes_home(),
+        )
+    }
+
+    /// Test constructor with an explicit hermes home (profile-scoped role store isolation).
+    #[cfg(test)]
+    pub fn new_with_home(
+        auth_mode: AuthMode,
+        default_workspace: PathBuf,
+        config: TeamsConfig,
+        hermes_home: PathBuf,
+    ) -> Self {
+        Self::new_with_paths(auth_mode, default_workspace, config, None, hermes_home)
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn new_with_paths(
+        auth_mode: AuthMode,
+        default_workspace: PathBuf,
+        config: TeamsConfig,
+        queue_path: Option<PathBuf>,
+        hermes_home: PathBuf,
     ) -> Self {
         let (events_tx, _) = broadcast::channel(256);
         let (directive_tx, _) = watch::channel(0u64);
@@ -265,6 +325,7 @@ impl AppState {
             known_workspaces: Mutex::new(vec![default_workspace]),
             activity: Mutex::new(ActivityStore::default()),
             queue_path,
+            hermes_home,
             full_access: AtomicBool::new(false),
             queue_load_error,
         }))

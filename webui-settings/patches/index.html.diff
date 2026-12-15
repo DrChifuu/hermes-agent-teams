@@ -1,0 +1,69 @@
+--- a/static/index.html
++++ b/static/index.html
+@@ -102,6 +102,7 @@
+   }
+ })()</script>
+ <link rel="stylesheet" href="static/style.css?v=__WEBUI_VERSION__">
++<link rel="stylesheet" href="static/agent-teams-settings.css?v=__WEBUI_VERSION__">
+   <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/xterm@5.3.0/css/xterm.css" integrity="sha384-LJcOxlx9IMbNXDqJ2axpfEQKkAYbFjJfhXexLfiRJhjDU81mzgkiQq8rkV0j6dVh" crossorigin="anonymous">
+   <!-- KaTeX math rendering CSS (loaded eagerly from vendored assets to prevent font CSP noise) -->
+   <link rel="stylesheet" href="static/vendor/katex/0.16.22/katex.min.css">
+@@ -428,6 +429,10 @@
+             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4"/></svg>
+             <span data-i18n="providers_tab_title">Providers</span>
+           </button>
++          <button type="button" class="side-menu-item" data-settings-section="agent-teams" onclick="switchSettingsSection('agent-teams',{fromSidebarItem:true})">
++            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9z"/><path d="M19 15l.8 2.2L22 18l-2.2.8L19 21l-.8-2.2L16 18l2.2-.8z"/></svg>
++            <span data-i18n="settings_tab_agent_teams">Agent Teams</span>
++          </button>
+           <button type="button" class="side-menu-item" data-settings-section="plugins" onclick="switchSettingsSection('plugins',{fromSidebarItem:true})">
+             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 2l3 7h7l-5.5 4.3 2.1 7L12 16.2 5.4 20.3l2.1-7L2 9h7z"/></svg>
+             <span data-i18n="settings_tab_plugins">Plugins</span>
+@@ -1016,6 +1021,20 @@
+       </div>
+     </div>
+     <div id="mainSettings" class="main-view">
++      <div class="settings-mobile-nav">
++        <label class="settings-mobile-nav-label" for="settingsSectionDropdown">Ajustes</label>
++        <select id="settingsSectionDropdown" aria-label="Sección de Ajustes" onchange="switchSettingsSection(this.value,{fromSidebarItem:true})">
++          <option value="conversation">Conversation</option>
++          <option value="appearance">Appearance</option>
++          <option value="preferences">Preferences</option>
++          <option value="providers">Providers</option>
++          <option value="agent-teams">Agent Teams</option>
++          <option value="plugins">Plugins</option>
++          <option value="extensions">Extensions</option>
++          <option value="system">System</option>
++          <option value="help">Help</option>
++        </select>
++      </div>
+       <div class="settings-main">
+           <div class="settings-pane active" id="settingsPaneConversation">
+             <div class="settings-section-head">
+@@ -1599,6 +1618,18 @@
+               No configurable providers found.
+             </div>
+           </div>
++          <div class="settings-pane" id="settingsPaneAgentTeams" data-atg-pane>
++            <div class="settings-section-head">
++              <div>
++                <div class="settings-section-title" data-i18n="settings_tab_agent_teams">Agent Teams</div>
++                <div class="settings-section-meta">Asigna proveedor, modelo, esfuerzo, skills y permisos por rol. Lo persistente rige próximos equipos; los equipos activos y sus turnos en curso no se alteran.</div>
++              </div>
++            </div>
++            <div id="agentTeamsRoot" class="atg-root" data-atg-root>
++              <div class="atg-loading" role="status">Cargando Agent Teams…</div>
++            </div>
++            <div id="agentTeamsLive" class="atg-sr-only" aria-live="polite" aria-atomic="true"></div>
++          </div>
+           <div class="settings-pane" id="settingsPanePlugins">
+             <div class="settings-section-head">
+               <div>
+@@ -1899,6 +1930,7 @@
+ <script src="static/messages.js?v=__WEBUI_VERSION__" defer></script>
+ <script src="static/extension_settings.js?v=__WEBUI_VERSION__" defer></script>
+ <script src="static/panels.js?v=__WEBUI_VERSION__" defer></script>
++<script src="static/agent-teams-settings.js?v=__WEBUI_VERSION__" defer></script>
+ <script src="static/onboarding.js?v=__WEBUI_VERSION__" defer></script>
+ <script src="static/boot.js?v=__WEBUI_VERSION__" defer></script>
+ <script src="static/outline.js?v=__WEBUI_VERSION__" defer></script>

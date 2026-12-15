@@ -449,3 +449,90 @@ class TeamsDaemonClient:
         if truncated:
             payload["truncated"] = True
         return self._request("POST", "/api/v1/activity", payload)
+
+    # ---------------------------------------------------------- roles (PLAN r2)
+
+    @staticmethod
+    def _profile_query(profile: str | None) -> str:
+        return f"?profile={urllib.parse.quote(profile, safe='')}" if profile else ""
+
+    def list_roles(self, profile: str | None = None) -> dict[str, Any]:
+        return self._request("GET", f"/api/v1/roles{self._profile_query(profile)}")
+
+    def get_role(self, role_id: str, profile: str | None = None) -> dict[str, Any]:
+        """Return the daemon response containing the role, or an explicit error envelope."""
+        res = self.list_roles(profile=profile)
+        if not res.get("ok"):
+            return res
+        roles = res.get("roles")
+        if isinstance(roles, list):
+            for role in roles:
+                if isinstance(role, dict) and role.get("id") == role_id:
+                    return {"ok": True, "role": role, "revision": res.get("revision")}
+        return {
+            "ok": False,
+            "status": 404,
+            "error": {
+                "code": "role_not_found",
+                "message": f"role_template_not_found: {role_id}",
+                "details": {"roleTemplateId": role_id},
+            },
+        }
+
+    def put_role(self, role_id: str, template: dict[str, Any], profile: str | None = None) -> dict[str, Any]:
+        return self._request(
+            "PUT", f"/api/v1/roles/{urllib.parse.quote(role_id, safe='')}{self._profile_query(profile)}", template
+        )
+
+    def delete_role(self, role_id: str, profile: str | None = None) -> dict[str, Any]:
+        return self._request(
+            "DELETE", f"/api/v1/roles/{urllib.parse.quote(role_id, safe='')}{self._profile_query(profile)}"
+        )
+
+    def validate_role(self, candidate: dict[str, Any], profile: str | None = None) -> dict[str, Any]:
+        return self._request("POST", f"/api/v1/roles/validate{self._profile_query(profile)}", candidate)
+
+    def policy_filters(self) -> dict[str, Any]:
+        res = self._request("GET", "/api/v1/policies")
+        policies = res.get("policies")
+        return policies if res.get("ok") and isinstance(policies, dict) else {}
+
+    def update_captain_route(
+        self,
+        *,
+        workspace: str,
+        team_id: str,
+        captain_session_id: str,
+        provider: str,
+        model: str,
+        reasoning_effort: str | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "workspace": workspace,
+            "teamId": team_id,
+            "captainSessionId": captain_session_id,
+            "provider": provider,
+            "model": model,
+        }
+        if reasoning_effort:
+            payload["reasoningEffort"] = reasoning_effort
+        return self._request("POST", "/api/v1/team/captain-route", payload)
+
+    def report_effective_route(
+        self,
+        *,
+        workspace: str,
+        team_id: str,
+        member_name: str,
+        effective_route: dict[str, Any],
+        captain_session_id: str | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "workspace": workspace,
+            "teamId": team_id,
+            "memberName": member_name,
+            "effectiveRoute": effective_route,
+        }
+        if captain_session_id:
+            payload["captainSessionId"] = captain_session_id
+        return self._request("POST", "/api/v1/member/effective-route", payload)

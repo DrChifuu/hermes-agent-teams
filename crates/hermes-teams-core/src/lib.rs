@@ -78,6 +78,9 @@ mod tests {
                 approval: Some("manual".to_string()),
                 members: vec![
                     PlanMemberInput {
+                        role_template_id: None,
+                        skills: Vec::new(),
+
                         name: "inventory".to_string(),
                         role: Some("engineer".to_string()),
                         provider: Some("deepseek".to_string()),
@@ -87,6 +90,9 @@ mod tests {
                         tool_policy: Some("implementer".to_string()),
                     },
                     PlanMemberInput {
+                        role_template_id: None,
+                        skills: Vec::new(),
+
                         name: "receipt".to_string(),
                         role: Some("engineer".to_string()),
                         provider: Some("deepseek".to_string()),
@@ -96,6 +102,9 @@ mod tests {
                         tool_policy: None,
                     },
                     PlanMemberInput {
+                        role_template_id: None,
+                        skills: Vec::new(),
+
                         name: "verifier".to_string(),
                         role: Some("verifier".to_string()),
                         provider: Some("deepseek".to_string()),
@@ -339,6 +348,9 @@ mod tests {
                 approval: Some("automatic".to_string()),
                 members: vec![
                     PlanMemberInput {
+                        role_template_id: None,
+                        skills: Vec::new(),
+
                         name: "dev".to_string(),
                         role: Some("engineer".to_string()),
                         provider: None,
@@ -348,6 +360,9 @@ mod tests {
                         tool_policy: None,
                     },
                     PlanMemberInput {
+                        role_template_id: None,
+                        skills: Vec::new(),
+
                         name: "rev".to_string(),
                         role: Some("security reviewer".to_string()),
                         provider: None,
@@ -562,6 +577,9 @@ mod tests {
                 team_id: "ops-team".to_string(),
                 description: Some("Updated plan".to_string()),
                 members: Some(vec![PlanMemberInput {
+                    role_template_id: None,
+                    skills: Vec::new(),
+
                     name: "alice".to_string(),
                     role: Some("operator".to_string()),
                     provider: None,
@@ -581,6 +599,9 @@ mod tests {
         engine.approve_team("ops-team").expect("approve");
         engine
             .add_member(AddMemberInput {
+                role_template_id: None,
+                skills: Vec::new(),
+
                 team_id: "ops-team".to_string(),
                 name: "bob".to_string(),
                 role: Some("engineer".to_string()),
@@ -766,6 +787,9 @@ mod tests {
                 captain_host: None,
                 approval: Some("automatic".into()),
                 members: vec![PlanMemberInput {
+                    role_template_id: None,
+                    skills: Vec::new(),
+
                     name: "worker".into(),
                     role: Some("dev".into()),
                     provider: Some("openai".into()),
@@ -803,6 +827,10 @@ mod tests {
 
         engine
             .update_member(crate::operations::UpdateMemberInput {
+                execution_prompt: None,
+                role_template_id: None,
+                skills: None,
+
                 team_id: created.team.id.clone(),
                 name: "worker".into(),
                 role: None,
@@ -841,6 +869,9 @@ mod tests {
                 captain_host: None,
                 approval: Some("automatic".into()),
                 members: vec![PlanMemberInput {
+                    role_template_id: None,
+                    skills: Vec::new(),
+
                     name: "alpha".into(),
                     role: Some("dev".into()),
                     provider: None,
@@ -933,6 +964,9 @@ mod tests {
                 captain_host: None,
                 approval: Some("manual".into()),
                 members: vec![PlanMemberInput {
+                    role_template_id: None,
+                    skills: Vec::new(),
+
                     name: "dev".into(),
                     role: Some("dev".into()),
                     provider: None,
@@ -1019,6 +1053,9 @@ mod tests {
                 approval: Some("automatic".into()),
                 members: vec![
                     PlanMemberInput {
+                        role_template_id: None,
+                        skills: Vec::new(),
+
                         name: "dev".into(),
                         role: Some("engineer".into()),
                         provider: None,
@@ -1028,6 +1065,9 @@ mod tests {
                         tool_policy: None,
                     },
                     PlanMemberInput {
+                        role_template_id: None,
+                        skills: Vec::new(),
+
                         name: "rev".into(),
                         role: Some("reviewer".into()),
                         provider: None,

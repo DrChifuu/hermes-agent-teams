@@ -52,8 +52,11 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/team/delete", post(team_delete_handler))
         .route("/api/v1/team/resolution", post(team_resolution_handler))
         .route("/api/v1/member/update", post(member_update_handler))
+        .route("/api/v1/team/captain-route", post(team_captain_route_handler))
+        .route("/api/v1/member/effective-route", post(member_effective_route_handler))
         .route("/api/v1/directives/ack", post(ack_directives_handler))
         .route("/api/v1/recover", post(recover_handler))
+        .merge(crate::roles::role_router())
         .with_state(state)
 }
 
@@ -1431,6 +1434,144 @@ async fn member_update_handler(
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct CaptainRouteBody {
+    #[serde(default)]
+    workspace: Option<String>,
+    team_id: String,
+    #[serde(default, alias = "sessionId")]
+    captain_session_id: Option<String>,
+    provider: String,
+    model: String,
+    #[serde(default)]
+    reasoning_effort: Option<String>,
+}
+
+/// Update the team's Captain route reference before a turn (PLAN.md §6.3).
+/// Only touches `captain_*` fields: member overrides are never rewritten.
+async fn team_captain_route_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<CaptainRouteBody>,
+) -> Result<Json<Value>, ApiError> {
+    verify_request_auth(state.auth_mode(), &headers)?;
+    let provider = body.provider.trim();
+    let model = body.model.trim();
+    let effort = body
+        .reasoning_effort
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if provider.is_empty() || model.is_empty() {
+        return Err(ApiError::bad_request(
+            "captain route requires non-empty provider and model".to_string(),
+        ));
+    }
+    let ws = require_web_scope(
+        &state,
+        body.workspace.as_deref(),
+        body.captain_session_id.as_deref(),
+        &body.team_id,
+    )?;
+    let session = body.captain_session_id.as_deref().unwrap_or("").trim();
+    let updated = state.with_write_engine(&ws, |engine| {
+        let mut team = engine.store().load_team(&body.team_id)?;
+        if !session.is_empty() && team.captain_session_id != session {
+            return Err(hermes_teams_core::TeamsError::PermissionDenied(format!(
+                "session does not own team '{}'",
+                body.team_id
+            )));
+        }
+        let mut changed = false;
+        if team.captain_provider.as_deref() != Some(provider) {
+            team.captain_provider = Some(provider.to_string());
+            changed = true;
+        }
+        if team.captain_model.as_deref() != Some(model) {
+            team.captain_model = Some(model.to_string());
+            changed = true;
+        }
+        if let Some(effort) = effort {
+            if team.captain_reasoning_effort.as_deref() != Some(effort) {
+                team.captain_reasoning_effort = Some(effort.to_string());
+                changed = true;
+            }
+        }
+        if changed {
+            team.updated_at = Some(hermes_teams_core::types::now_ms());
+            engine.store().save_team(&team)?;
+        }
+        Ok::<_, hermes_teams_core::TeamsError>(team)
+    })?;
+    state.publish_event(&ws, Some(updated.id.clone()), "captain_route_updated");
+    Ok(Json(json!({
+        "ok": true,
+        "teamId": updated.id,
+        "captainProvider": updated.captain_provider,
+        "captainModel": updated.captain_model,
+        "captainReasoningEffort": updated.captain_reasoning_effort,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MemberEffectiveRouteBody {
+    #[serde(default)]
+    workspace: Option<String>,
+    team_id: String,
+    member_name: String,
+    #[serde(default, alias = "sessionId")]
+    captain_session_id: Option<String>,
+    effective_route: Value,
+}
+
+/// Persist the effective route resolved by the plugin for one member (audit/panel).
+/// Append-only metadata: never mutates the member's configured overrides.
+async fn member_effective_route_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<MemberEffectiveRouteBody>,
+) -> Result<Json<Value>, ApiError> {
+    verify_request_auth(state.auth_mode(), &headers)?;
+    if !body.effective_route.is_object() {
+        return Err(ApiError::bad_request(
+            "effectiveRoute must be a JSON object".to_string(),
+        ));
+    }
+    let ws = require_web_scope(
+        &state,
+        body.workspace.as_deref(),
+        body.captain_session_id.as_deref(),
+        &body.team_id,
+    )?;
+    let session = body.captain_session_id.as_deref().unwrap_or("").trim();
+    let member_name = body.member_name.trim();
+    let updated = state.with_write_engine(&ws, |engine| {
+        let mut team = engine.store().load_team(&body.team_id)?;
+        if !session.is_empty() && team.captain_session_id != session {
+            return Err(hermes_teams_core::TeamsError::PermissionDenied(format!(
+                "session does not own team '{}'",
+                body.team_id
+            )));
+        }
+        let member = team
+            .find_member_mut(member_name)
+            .ok_or_else(|| hermes_teams_core::TeamsError::MemberNotFound(member_name.to_string()))?;
+        member.effective_route = Some(body.effective_route.clone());
+        team.updated_at = Some(hermes_teams_core::types::now_ms());
+        engine.store().save_team(&team)?;
+        Ok::<_, hermes_teams_core::TeamsError>(team)
+    })?;
+    state.publish_event(&ws, Some(updated.id.clone()), "member_effective_route");
+    Ok(Json(json!({
+        "ok": true,
+        "teamId": updated.id,
+        "member": member_name,
+        "effectiveRoute": body.effective_route,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct TeamResolutionBody {
     #[serde(default)]
     workspace: Option<String>,
@@ -1482,6 +1623,9 @@ fn compact_tool_output(
                 "provider": m.provider,
                 "model": m.model,
                 "toolPolicy": m.tool_policy,
+                "roleTemplateId": m.role_template_id,
+                "skills": m.skills,
+                "effectiveRoute": m.effective_route,
             })
         })
         .collect();
@@ -2091,6 +2235,9 @@ mod tests {
                         captain_host: host.map(ToString::to_string),
                         approval: Some("automatic".into()),
                         members: vec![hermes_teams_core::operations::PlanMemberInput {
+                            role_template_id: None,
+                            skills: Vec::new(),
+
                             name: "w1".into(),
                             role: Some("dev".into()),
                             provider: None,
@@ -3245,7 +3392,10 @@ mod tests {
             model: None,
             reasoning_effort: None,
             execution_prompt: None,
-            tool_filter: None,
+            role_template_id: None,
+                    skills: Vec::new(),
+                    route_explicit: None,
+                                tool_filter: None,
             subagent_id: "sa-a".into(),
             task_id: Some("t1".into()),
             attempt_id: dir["attempt_id"].as_str().map(str::to_string),

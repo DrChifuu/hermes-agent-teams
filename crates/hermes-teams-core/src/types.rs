@@ -577,6 +577,22 @@ pub struct TeamModelFallback {
     pub model: String,
 }
 
+/// Which member route fields came from an explicit caller override (prompt / panel)
+/// instead of being inherited from the Captain or a role template. `None` on an old team
+/// record means "legacy record: every stored field is treated as explicit".
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RouteProvenance {
+    #[serde(default)]
+    pub provider: bool,
+    #[serde(default)]
+    pub model: bool,
+    #[serde(default)]
+    pub reasoning_effort: bool,
+    #[serde(default)]
+    pub execution_prompt: bool,
+}
+
 /// One team member backed by a continuable Hermes subagent.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -595,6 +611,18 @@ pub struct TeamMember {
     pub reasoning_effort: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub execution_prompt: Option<String>,
+    /// Persistent role template (`RoleTemplate.id`) governing this member (PLAN.md §5).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role_template_id: Option<String>,
+    /// Optional explicit skills requested for this member/turn (merged with role skills).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skills: Vec<String>,
+    /// Provenance of the stored route fields (prompt override vs inherited Captain).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route_explicit: Option<RouteProvenance>,
+    /// Effective route resolved by the plugin immediately before the last turn (audit).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_route: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fallback: Option<TeamModelFallback>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1193,6 +1221,12 @@ pub enum EngineDirective {
         model: Option<String>,
         reasoning_effort: Option<String>,
         execution_prompt: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        role_template_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        skills: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        route_explicit: Option<RouteProvenance>,
         tool_filter: Option<MemberToolFilter>,
         task_id: Option<String>,
         attempt_id: Option<String>,
@@ -1212,6 +1246,12 @@ pub enum EngineDirective {
         model: Option<String>,
         reasoning_effort: Option<String>,
         execution_prompt: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        role_template_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        skills: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        route_explicit: Option<RouteProvenance>,
         tool_filter: Option<MemberToolFilter>,
         subagent_id: String,
         task_id: Option<String>,

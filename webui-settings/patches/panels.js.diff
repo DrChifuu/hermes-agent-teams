@@ -1,0 +1,63 @@
+--- a/static/panels.js
++++ b/static/panels.js
+@@ -8908,7 +8908,7 @@
+     _settingsSection = name;
+     return;
+   }
+-  let section=(name==='appearance'||name==='preferences'||name==='providers'||name==='plugins'||name==='extensions'||name==='system'||name==='help')?name:'conversation';
++  let section=(name==='appearance'||name==='preferences'||name==='providers'||name==='agent-teams'||name==='plugins'||name==='extensions'||name==='system'||name==='help')?name:'conversation';
+   // Deep-linking to the Plugins pane when the tab is hidden (no plugins
+   // installed, #3457) falls back to Conversation. Resolve this BEFORE toggling
+   // panes/sidebar/dropdown below so every downstream selection uses the
+@@ -8920,13 +8920,16 @@
+   }
+   _settingsSection=section;
+   _currentSettingsSection=section;
+-  const map={conversation:'Conversation',appearance:'Appearance',preferences:'Preferences',providers:'Providers',plugins:'Plugins',extensions:'Extensions',system:'System',help:'Help'};
++  const map={conversation:'Conversation',appearance:'Appearance',preferences:'Preferences',providers:'Providers','agent-teams':'AgentTeams',plugins:'Plugins',extensions:'Extensions',system:'System',help:'Help'};
+   // Sidebar menu items
+   document.querySelectorAll('#settingsMenu .side-menu-item').forEach(it=>{
+-    it.classList.toggle('active', it.dataset.settingsSection===section);
++    const active = it.dataset.settingsSection===section;
++    it.classList.toggle('active', active);
++    if(active) it.setAttribute('aria-current','page');
++    else it.removeAttribute('aria-current');
+   });
+   // Panes in main
+-  ['conversation','appearance','preferences','providers','plugins','extensions','system','help'].forEach(key=>{
++  ['conversation','appearance','preferences','providers','agent-teams','plugins','extensions','system','help'].forEach(key=>{
+     const pane=$('settingsPane'+map[key]);
+     if(pane) pane.classList.toggle('active', key===section);
+   });
+@@ -8938,6 +8941,7 @@
+   // fresh fetch, which would detach the field it is about to scroll to.
+   if(!(opts&&opts.skipLazyLoad)){
+     if(section==='providers') loadProvidersPanel();
++    if(section==='agent-teams' && typeof loadAgentTeamsPanel==='function') loadAgentTeamsPanel();
+     if(section==='plugins') loadPluginsPanel();
+     if(section==='extensions') loadExtensionsPanel();
+   }
+@@ -9022,6 +9026,7 @@
+     settingsPaneAppearance: 'appearance',
+     settingsPanePreferences: 'preferences',
+     settingsPaneProviders: 'providers',
++    settingsPaneAgentTeams: 'agent-teams',
+     settingsPanePlugins: 'plugins',
+     settingsPaneExtensions: 'extensions',
+     settingsPaneSystem: 'system',
+@@ -9146,6 +9151,7 @@
+       appearance: t('settings_tab_appearance') || 'Appearance',
+       preferences: t('settings_tab_preferences') || 'Preferences',
+       providers: t('providers_tab_title') || 'Providers',
++      'agent-teams': t('settings_tab_agent_teams') || 'Agent Teams',
+       plugins: t('settings_tab_plugins') || 'Plugins',
+       extensions: t('settings_tab_extensions') || 'Extensions',
+       system: t('settings_tab_system') || 'System',
+@@ -9275,6 +9281,7 @@
+     appearance: 'settingsPaneAppearance',
+     preferences: 'settingsPanePreferences',
+     providers: 'settingsPaneProviders',
++    'agent-teams': 'settingsPaneAgentTeams',
+     plugins: 'settingsPanePlugins',
+     extensions: 'settingsPaneExtensions',
+     system: 'settingsPaneSystem',

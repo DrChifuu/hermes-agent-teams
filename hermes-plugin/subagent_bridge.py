@@ -18,6 +18,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
+from . import roles as role_engine
 from .bridge_state import BridgeState
 from .client import StreamConnectionError, StreamUnsupportedError, TeamsDaemonClient
 from .prompts import MEMBER_INSTRUCTIONS
@@ -370,10 +371,25 @@ class SubagentBridge:
         host_kind: str | None = None,
         state: BridgeState | None = None,
         state_path: str | Path | None = None,
+        model_catalog_provider: Any = None,
+        skills_catalog_provider: Any = None,
+        role_provider: Any = None,
+        policy_provider: Any = None,
+        captain_route_provider: Any = None,
+        webui_base_url: str | None = None,
     ) -> None:
         self.ctx = ctx
         self.client = client
         self.host_kind: str = (host_kind or _detect_host_runtime()).strip() or "cli"
+        # Role engine (PLAN.md r2) injection points for tests / custom hosts.
+        self._model_catalog_provider = model_catalog_provider
+        self._skills_catalog_provider = skills_catalog_provider
+        self._role_provider = role_provider
+        self._policy_provider = policy_provider
+        self._captain_route_provider = captain_route_provider
+        self._webui_base_url = webui_base_url
+        # team\0member -> effective resolved route metadata (audit / panel origin).
+        self._effective_routes: dict[str, dict[str, Any]] = {}
         # Durable FIFO inbox + ACK/dedup journal + persisted tool policies.
         self._state: BridgeState = state or BridgeState(state_path)
         self._watchdog_pending: dict[str, str] = {}
@@ -643,6 +659,339 @@ class SubagentBridge:
         except Exception as exc:  # noqa: BLE001
             return None, f"tool_policy_unreadable: {exc}"
         return policy, None
+
+    # --------------------------------------------------- role engine (PLAN r2)
+
+    def effective_route(self, team_id: str, member_name: str) -> dict[str, Any] | None:
+        """Last effective route resolved for a member (audit/test hook)."""
+        return self._effective_routes.get(f"{team_id or ''}\x00{member_name or ''}")
+
+    def _profile_id_for_session(self, captain_session_id: str) -> str | None:
+        home = None
+        try:
+            home = self.resolve_captain_profile_home(
+                captain_session_id, self._peek_parent_agent(captain_session_id)
+            )
+        except Exception:  # noqa: BLE001
+            home = None
+        home = home or _active_profile_home()
+        if not home:
+            return None
+        hermes_home = (os.environ.get("HERMES_HOME") or "").strip() or None
+        profile_id = role_engine.profile_id_for_home(home, hermes_home)
+        if profile_id == "default":
+            return None
+        return profile_id
+
+    def _fetch_role_template(self, role_id: str, profile_id: str | None) -> dict[str, Any] | None:
+        if self._role_provider is not None:
+            template = self._role_provider(role_id, profile_id)
+            if template is None:
+                raise role_engine.RoleResolutionError(
+                    "role_template_not_found",
+                    f"role_template_not_found: {role_id}",
+                    {"roleTemplateId": role_id},
+                )
+            if not isinstance(template, dict):
+                raise role_engine.RoleResolutionError(
+                    "role_template_invalid", f"role template '{role_id}' is not an object"
+                )
+            return template
+        res = self.client.get_role(role_id, profile=profile_id)
+        if isinstance(res, dict) and res.get("ok") and isinstance(res.get("role"), dict):
+            return res["role"]
+        payload = res if isinstance(res, dict) else {"error": "role template store unavailable"}
+        if payload.get("ok") and isinstance(payload.get("role"), dict):
+            return payload["role"]
+        # list response without the requested id -> explicit not found
+        if isinstance(res, dict) and res.get("ok") and isinstance(res.get("roles"), list):
+            raise role_engine.RoleResolutionError(
+                "role_template_not_found",
+                f"role_template_not_found: {role_id}",
+                {"roleTemplateId": role_id},
+            )
+        if isinstance(res, dict) and res.get("ok") and "role" in res and res["role"] is None:
+            raise role_engine.RoleResolutionError(
+                "role_template_not_found",
+                f"role_template_not_found: {role_id}",
+                {"roleTemplateId": role_id},
+            )
+        raise role_engine.role_template_error_from_response(payload, role_id)
+
+    def _fetch_model_catalog(self) -> Any:
+        if self._model_catalog_provider is not None:
+            return self._model_catalog_provider()
+        return role_engine.fetch_live_models(self._webui_base_url)
+
+    def _fetch_skills_catalog(self) -> Any:
+        if self._skills_catalog_provider is not None:
+            return self._skills_catalog_provider()
+        return role_engine.fetch_live_skills(self._webui_base_url)
+
+    def _fetch_policy_filters(self) -> dict[str, Any]:
+        if self._policy_provider is not None:
+            return self._policy_provider() or {}
+        getter = getattr(self.client, "policy_filters", None)
+        if callable(getter):
+            try:
+                return getter() or {}
+            except Exception:  # noqa: BLE001
+                return {}
+        return {}
+
+    def _resolve_captain_for_turn(self, captain_session_id: str, workspace: str = "") -> dict[str, Any]:
+        sid = (captain_session_id or "").strip()
+        if self._captain_route_provider is not None:
+            try:
+                res = self._captain_route_provider(sid)
+                if isinstance(res, dict):
+                    return res
+                return {"resolved": False, "source": "unresolved", "provider": None,
+                        "model": None, "reasoningEffort": None, "sessionId": sid or None}
+            except Exception as exc:  # noqa: BLE001
+                return {"resolved": False, "source": "unresolved", "provider": None,
+                        "model": None, "reasoningEffort": None, "sessionId": sid or None,
+                        "errors": [str(exc)]}
+        parent = None
+        if sid:
+            try:
+                parent = self.get_captain_agent(sid) or self._peek_parent_agent(sid)
+            except Exception:  # noqa: BLE001
+                parent = None
+        if parent is None:
+            parent = self._last_captain_agent
+        profile_home = None
+        try:
+            profile_home = self.resolve_captain_profile_home(sid, parent)
+        except Exception:  # noqa: BLE001
+            profile_home = None
+        try:
+            return role_engine.resolve_captain_route(
+                session_id=sid,
+                parent_agent=parent,
+                webui_base_url=self._webui_base_url,
+                hermes_home=profile_home or _active_profile_home(),
+            )
+        except Exception as exc:  # noqa: BLE001
+            return {"resolved": False, "source": "unresolved", "provider": None,
+                    "model": None, "reasoningEffort": None, "sessionId": sid or None,
+                    "errors": [str(exc)]}
+
+    def _resolve_dispatch(
+        self,
+        d: dict[str, Any],
+        *,
+        team_id: str,
+        member_name: str,
+        role: str,
+        captain_sid: str,
+        workspace: str,
+    ) -> dict[str, Any]:
+        """Resolve prompt > role template > Captain session before a member turn.
+
+        Raises :class:`role_engine.RoleResolutionError` (fail-closed) and never substitutes
+        a missing model, skill, template or policy.
+        """
+        role_template_id = str(
+            d.get("role_template_id") or d.get("roleTemplateId") or ""
+        ).strip() or None
+        raw_prompt_skills = d.get("skills") or []
+        if isinstance(raw_prompt_skills, str):
+            raw_prompt_skills = [raw_prompt_skills]
+        if not isinstance(raw_prompt_skills, list):
+            raise role_engine.RoleResolutionError(
+                "skills_invalid", "member skills must be a list of skill names"
+            )
+        raw_flags = d.get("route_explicit") or d.get("routeExplicit")
+        if isinstance(raw_flags, dict):
+            def _flag(camel: str, snake: str) -> bool:
+                if camel in raw_flags:
+                    return bool(raw_flags.get(camel))
+                if snake in raw_flags:
+                    return bool(raw_flags.get(snake))
+                return False
+            flags = {
+                "provider": _flag("provider", "provider"),
+                "model": _flag("model", "model"),
+                "reasoningEffort": _flag("reasoningEffort", "reasoning_effort"),
+                "executionPrompt": _flag("executionPrompt", "execution_prompt"),
+            }
+        elif isinstance(raw_flags, bool):
+            flags = {k: raw_flags for k in ("provider", "model", "reasoningEffort", "executionPrompt")}
+        else:
+            # Legacy record without provenance: stored fields are explicit overrides.
+            flags = {k: True for k in ("provider", "model", "reasoningEffort", "executionPrompt")}
+
+        raw_filter = d.get("tool_filter") or d.get("toolFilter")
+        prompt: dict[str, Any] = {
+            "provider": d.get("provider") if flags["provider"] else None,
+            "model": d.get("model") if flags["model"] else None,
+            "reasoningEffort": (
+                d.get("reasoning_effort") or d.get("reasoningEffort")
+            ) if flags["reasoningEffort"] else None,
+            "executionPrompt": (
+                d.get("execution_prompt") or d.get("executionPrompt")
+            ) if flags["executionPrompt"] else None,
+            "skills": raw_prompt_skills,
+        }
+
+        profile_id = self._profile_id_for_session(captain_sid)
+        role_template: dict[str, Any] | None = None
+        if role_template_id:
+            role_template = self._fetch_role_template(role_template_id, profile_id)
+            if role_template.get("enabled") is False:
+                raise role_engine.RoleResolutionError(
+                    "role_template_disabled",
+                    f"role_template_disabled: {role_template_id}",
+                    {"roleTemplateId": role_template_id},
+                )
+            # Daemon-resolved member filter acts as the prompt/panel policy override.
+            prompt["toolPolicy"] = d.get("tool_policy") or d.get("toolPolicy")
+            if raw_filter is not None:
+                prompt["toolFilter"] = raw_filter
+
+        captain = self._resolve_captain_for_turn(captain_sid, workspace)
+        session_route = (
+            captain
+            if isinstance(captain, dict)
+            and (captain.get("provider") or captain.get("model"))
+            and captain.get("resolved", True) is not False
+            else None
+        )
+        strict = bool(role_template_id or raw_prompt_skills)
+        model_catalog = None
+        skills_catalog = None
+        policy_filters = None
+        if strict:
+            model_catalog = self._fetch_model_catalog()
+            asked_skills = list(raw_prompt_skills) + list(
+                (role_template or {}).get("skills") or []
+            )
+            if asked_skills:
+                skills_catalog = self._fetch_skills_catalog()
+            prompt_policy_id = prompt.get("toolPolicy")
+            if role_template_id or prompt_policy_id:
+                policy_filters = self._fetch_policy_filters()
+        else:
+            prompt.pop("toolPolicy", None)
+            prompt.pop("toolFilter", None)
+
+        try:
+            effective = role_engine.resolve_effective_member_route(
+                prompt=prompt,
+                role_template=role_template,
+                role_template_id=role_template_id,
+                session_route=session_route,
+                model_catalog=model_catalog,
+                skills_catalog=skills_catalog,
+                policy_filters=policy_filters,
+                max_skills=int(os.environ.get("HERMES_TEAMS_MAX_SKILLS", "16")),
+                max_prompt_chars=int(
+                    os.environ.get(
+                        "HERMES_TEAMS_MAX_EXECUTION_PROMPT_CHARS",
+                        str(role_engine.DEFAULT_MAX_EXECUTION_PROMPT_CHARS),
+                    )
+                ),
+                strict_catalog=strict,
+                require_session_route=bool(role_template_id),
+            )
+        except role_engine.RoleResolutionError:
+            raise
+
+        use_legacy_filter = False
+        tool_filter: dict[str, Any] | None = None
+        if role_template_id or prompt.get("toolPolicy"):
+            raw_effective = effective.get("toolFilter")
+            if raw_effective is not None:
+                normalized = {
+                    "deny": list(raw_effective.get("deny") or []),
+                }
+                if raw_effective.get("allow") is not None:
+                    normalized["allow"] = list(raw_effective.get("allow") or [])
+                if raw_effective.get("closed") is True:
+                    normalized["closed"] = True
+                tool_filter, pol_err = self._resolve_tool_filter(
+                    normalized, team_id, member_name, role
+                )
+                if pol_err:
+                    raise role_engine.RoleResolutionError("tool_policy_invalid", pol_err)
+        else:
+            use_legacy_filter = True
+
+        # Update team's Captain route reference before the turn (member overrides untouched).
+        if (
+            isinstance(captain, dict)
+            and captain.get("provider")
+            and captain.get("model")
+            and captain_sid
+            and team_id
+        ):
+            updater = getattr(self.client, "update_captain_route", None)
+            if callable(updater):
+                try:
+                    updater(
+                        workspace=workspace,
+                        team_id=team_id,
+                        captain_session_id=captain_sid,
+                        provider=str(captain["provider"]),
+                        model=str(captain["model"]),
+                        reasoning_effort=captain.get("reasoningEffort"),
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    _log.debug("Captain route reference update failed for %s: %s", team_id, exc)
+
+        meta = {
+            "provider": effective["provider"],
+            "model": effective["model"],
+            "reasoningEffort": effective["reasoningEffort"],
+            "executionPrompt": effective["executionPrompt"],
+            "skillsResolved": effective["skills"],
+            "toolPolicy": effective["toolPolicy"],
+            "toolPolicyBase": effective["toolPolicyBase"],
+            "toolPolicyPrompt": effective["toolPolicyPrompt"],
+            "roleTemplateId": effective["roleTemplateId"],
+            "templateRevision": effective["templateRevision"],
+            "routeSource": effective["routeSource"],
+            "fieldSources": effective["fieldSources"],
+            "resolvedAt": effective["resolvedAt"],
+            "sessionId": effective["sessionId"],
+            "captainSource": captain.get("source") if isinstance(captain, dict) else None,
+            "captainResolvedAt": captain.get("resolvedAt") if isinstance(captain, dict) else None,
+            "profile": profile_id or "default",
+        }
+        self._effective_routes[f"{team_id or ''}\x00{member_name or ''}"] = meta
+        reporter = getattr(self.client, "report_effective_route", None)
+        if callable(reporter) and team_id and member_name:
+            try:
+                reporter(
+                    workspace=workspace,
+                    team_id=team_id,
+                    member_name=member_name,
+                    effective_route=meta,
+                    captain_session_id=captain_sid or None,
+                )
+            except Exception as exc:  # noqa: BLE001
+                _log.debug("Effective route report failed for %s/%s: %s", team_id, member_name, exc)
+        _log.info(
+            "Resolved member route %s/%s: %s/%s effort=%s source=%s template=%s",
+            team_id,
+            member_name,
+            meta["provider"],
+            meta["model"],
+            meta["reasoningEffort"],
+            meta["routeSource"],
+            meta["roleTemplateId"],
+        )
+        return {
+            "provider": effective["provider"],
+            "model": effective["model"],
+            "reasoning_effort": effective["reasoningEffort"],
+            "execution_prompt": effective["executionPrompt"],
+            "skills": list(effective["skills"] or []),
+            "tool_filter": tool_filter,
+            "use_legacy_filter": use_legacy_filter,
+            "effective": meta,
+        }
 
     def _await_terminal(self, lifecycle: Any, handle: Any, *, timeout: float | None = None) -> bool:
         """Bounded wait for the previous turn to reach a terminal state before relaunching."""
@@ -2312,6 +2661,8 @@ class SubagentBridge:
         tool_filter: dict[str, Any] | None,
         goal_prompt: str,
         workspace: str,
+        skills_required: list[str] | None = None,
+        effective_route: dict[str, Any] | None = None,
     ) -> tuple[str, str | None]:
         with self._lock:
             for sid in self._handles:
@@ -2351,6 +2702,8 @@ class SubagentBridge:
                 tool_filter=tool_filter,
                 goal_prompt=goal_prompt,
                 workspace=workspace,
+                skills_required=skills_required,
+                effective_route=effective_route,
             )
 
     def _launch_member_turn_scoped(
@@ -2367,6 +2720,8 @@ class SubagentBridge:
         tool_filter: dict[str, Any] | None,
         goal_prompt: str,
         workspace: str,
+        skills_required: list[str] | None = None,
+        effective_route: dict[str, Any] | None = None,
     ) -> tuple[str, str | None]:
         context_parts = [
             MEMBER_INSTRUCTIONS,
@@ -2376,6 +2731,15 @@ class SubagentBridge:
         ]
         if workspace:
             context_parts.append(f"Workspace directory: {workspace}")
+        if skills_required:
+            skill_lines = "\n".join(
+                f'- Carga `{name}` con skill_view(name="{name}") antes de empezar.'
+                for name in skills_required
+            )
+            context_parts.append(
+                "Required skills (obligatorias; cárgalas con skill_view antes de trabajar):\n"
+                + skill_lines
+            )
         if execution_prompt:
             context_parts.append(f"Execution instructions:\n{execution_prompt}")
         full_context = "\n\n".join(context_parts)
@@ -2418,6 +2782,15 @@ class SubagentBridge:
                     meta['writer_key'] = writer_key
                 if clean_effort:
                     meta["reasoning_effort"] = clean_effort
+                if effective_route:
+                    meta["role_template_id"] = effective_route.get("roleTemplateId") or ""
+                    meta["template_revision"] = effective_route.get("templateRevision")
+                    meta["route_source"] = effective_route.get("routeSource") or ""
+                    meta["resolved_at"] = effective_route.get("resolvedAt") or ""
+                    meta["skills_resolved"] = ",".join(effective_route.get("skillsResolved") or [])
+                    meta["effective_tool_policy"] = effective_route.get("toolPolicy") or ""
+                    meta["captain_route_source"] = effective_route.get("captainSource") or ""
+                    meta["effective_route"] = json.dumps(effective_route, ensure_ascii=False)
                 req: dict[str, Any] = {
                     "goal": goal_prompt,
                     "context": full_context,
@@ -2514,7 +2887,44 @@ class SubagentBridge:
 
         if journal_key and not self._launch_allowed(d, workspace):
             return
-        tool_filter, pol_err = self._resolve_tool_filter(raw_filter, team_id, member_name, role)
+        skills_required: list[str] = []
+        effective_route: dict[str, Any] | None = None
+        try:
+            dispatch = self._resolve_dispatch(
+                d,
+                team_id=team_id,
+                member_name=member_name,
+                role=role,
+                captain_sid=captain_sid,
+                workspace=workspace,
+            )
+        except role_engine.RoleResolutionError as exc:
+            err_text = exc.legacy_error()
+            res = self.client.bind_member(
+                workspace=workspace,
+                team_id=team_id,
+                member_name=member_name,
+                subagent_id="",
+                spawn_error=err_text,
+                **identity,
+            )
+            _log.warning("Spawn blocked for %s/%s: %s", team_id, member_name, err_text)
+            if isinstance(res, dict) and not res.get("ignored"):
+                dirs = res.get("directives")
+                if isinstance(dirs, list) and dirs:
+                    self.execute_directives(dirs, workspace=workspace)
+            return
+        provider = dispatch["provider"]
+        model = dispatch["model"]
+        reasoning_effort = dispatch["reasoning_effort"]
+        execution_prompt = dispatch["execution_prompt"]
+        skills_required = dispatch["skills"]
+        effective_route = dispatch["effective"]
+        tool_filter = dispatch["tool_filter"]
+        if dispatch.get("use_legacy_filter"):
+            tool_filter, pol_err = self._resolve_tool_filter(raw_filter, team_id, member_name, role)
+        else:
+            pol_err = None
         if pol_err:
             res = self.client.bind_member(
                 workspace=workspace,
@@ -2547,6 +2957,8 @@ class SubagentBridge:
             tool_filter=tool_filter,
             goal_prompt=initial_prompt,
             workspace=workspace,
+            skills_required=skills_required,
+            effective_route=effective_route,
         )
         if subagent_id:
             self._member_runs[subagent_id] = identity
@@ -2712,7 +3124,33 @@ class SubagentBridge:
         goal_prompt = "\n\n".join(goals)
 
         raw_filter = d.get("tool_filter") or d.get("toolFilter")
-        tool_filter, pol_err = self._resolve_tool_filter(raw_filter, team_id, member_name)
+        role = str(d.get("role") or "teammate")
+        try:
+            dispatch = self._resolve_dispatch(
+                d,
+                team_id=team_id,
+                member_name=member_name,
+                role=role,
+                captain_sid=captain_sid,
+                workspace=workspace,
+            )
+        except role_engine.RoleResolutionError as exc:
+            err_text = exc.legacy_error()
+            self.client.bind_member(
+                workspace=workspace,
+                team_id=team_id,
+                member_name=member_name,
+                subagent_id="",
+                spawn_error=err_text,
+                **identity,
+            )
+            _log.warning("Assign blocked for %s/%s: %s", team_id, member_name, err_text)
+            return
+        tool_filter = dispatch["tool_filter"]
+        if dispatch.get("use_legacy_filter"):
+            tool_filter, pol_err = self._resolve_tool_filter(raw_filter, team_id, member_name, role)
+        else:
+            pol_err = None
         if pol_err:
             self.client.bind_member(
                 workspace=workspace,
@@ -2734,14 +3172,16 @@ class SubagentBridge:
             team_id=team_id,
             captain_session_id=captain_sid,
             member_name=member_name,
-            role=str(d.get("role") or "teammate"),
-            provider=d.get("provider"),
-            model=d.get("model"),
-            reasoning_effort=d.get("reasoning_effort") or d.get("reasoningEffort"),
-            execution_prompt=d.get("execution_prompt") or d.get("executionPrompt"),
+            role=role,
+            provider=dispatch["provider"],
+            model=dispatch["model"],
+            reasoning_effort=dispatch["reasoning_effort"],
+            execution_prompt=dispatch["execution_prompt"],
             tool_filter=tool_filter,
             goal_prompt=goal_prompt,
             workspace=workspace,
+            skills_required=dispatch["skills"],
+            effective_route=dispatch["effective"],
         )
         if new_sid:
             self._member_runs[new_sid] = identity

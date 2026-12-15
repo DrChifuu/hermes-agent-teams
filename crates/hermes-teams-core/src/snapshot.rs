@@ -55,6 +55,12 @@ pub struct SnapshotMember {
     pub reasoning_effort: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_policy: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role_template_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skills: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_route: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub current_task: Option<String>,
     pub assigned_task_ids: Vec<String>,
@@ -246,6 +252,9 @@ fn build_team_snapshot_with_dir(
                 model: m.model.clone(),
                 reasoning_effort: m.reasoning_effort.clone(),
                 tool_policy: m.tool_policy.clone(),
+                role_template_id: m.role_template_id.clone(),
+                skills: m.skills.clone(),
+                effective_route: m.effective_route.clone(),
                 current_task,
                 assigned_task_ids,
                 completed_tasks,

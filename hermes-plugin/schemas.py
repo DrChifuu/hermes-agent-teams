@@ -29,6 +29,15 @@ TOOL_SCHEMAS: dict[str, dict] = {
                             "model": {"type": "string"},
                             "reasoningEffort": {"type": "string"},
                             "executionPrompt": {"type": "string"},
+                            "roleTemplateId": {
+                                "type": "string",
+                                "description": "Optional persistent RoleTemplate id (PLAN.md §3/§5). Precedence per field: prompt override > role template > Captain session route.",
+                            },
+                            "skills": {
+                                "type": "array",
+                                "items": {"type": "string"},
+                                "description": "Optional explicit skills requested for this member; merged with role template skills and revalidated against /api/skills at dispatch.",
+                            },
                             "toolPolicy": {
                                 "type": "string",
                                 "description": "Optional tool policy id. Built-ins: 'readonly' (blocks write_file/patch/edit/delete/skill_manage; auto-applied to reviewer/architect/auditor roles), 'strict-readonly' (also blocks terminal/execute_code), 'coding', 'deploy', 'full'. Custom policies can be declared in ~/.hermes/agent-teams.yaml.",
@@ -105,6 +114,8 @@ TOOL_SCHEMAS: dict[str, dict] = {
                 "model": {"type": "string"},
                 "reasoningEffort": {"type": "string"},
                 "executionPrompt": {"type": "string"},
+                "roleTemplateId": {"type": "string"},
+                "skills": {"type": "array", "items": {"type": "string"}},
                 "toolPolicy": {"type": "string"},
             },
             "required": ["teamId", "name"],

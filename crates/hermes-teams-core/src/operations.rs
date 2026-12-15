@@ -13,10 +13,7 @@ use crate::scopes::{
 };
 use crate::store::TeamStore;
 use crate::types::{
-    gen_token, new_directive_id, now_ms, sanitize_id, AcceptanceResult, CommandResult, Delivery,
-    EngineDirective, MemberStatus, PlanReviewState, ReviewFinding, ReviewPolicy, ReviewVerdict,
-    TaskKind, TaskPlanningMode, TaskRevision, TaskStatus, TeamMember, TeamMessage, TeamPhase,
-    TeamProfileSnapshot, TeamState, TeamTask,
+    gen_token, new_directive_id, now_ms, sanitize_id, AcceptanceResult, CommandResult, Delivery, EngineDirective, MemberStatus, PlanReviewState, ReviewFinding, ReviewPolicy, ReviewVerdict, TaskKind, TaskPlanningMode, TaskRevision, TaskStatus, TeamMember, TeamMessage, TeamPhase, TeamProfileSnapshot, TeamState, TeamTask, RouteProvenance,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -113,6 +110,10 @@ pub struct PlanMemberInput {
     pub reasoning_effort: Option<String>,
     #[serde(default)]
     pub execution_prompt: Option<String>,
+    #[serde(default)]
+    pub role_template_id: Option<String>,
+    #[serde(default)]
+    pub skills: Vec<String>,
     #[serde(default)]
     pub tool_policy: Option<String>,
 }
@@ -218,6 +219,10 @@ pub struct AddMemberInput {
     #[serde(default)]
     pub execution_prompt: Option<String>,
     #[serde(default)]
+    pub role_template_id: Option<String>,
+    #[serde(default)]
+    pub skills: Vec<String>,
+    #[serde(default)]
     pub tool_policy: Option<String>,
     #[serde(default)]
     pub captain_provider: Option<String>,
@@ -243,6 +248,12 @@ pub struct UpdateMemberInput {
     pub model: Option<String>,
     #[serde(default)]
     pub reasoning_effort: Option<String>,
+    #[serde(default)]
+    pub execution_prompt: Option<String>,
+    #[serde(default)]
+    pub role_template_id: Option<String>,
+    #[serde(default)]
+    pub skills: Option<Vec<String>>,
     #[serde(default)]
     pub tool_policy: Option<String>,
 }
@@ -470,6 +481,8 @@ impl TeamEngine {
                         model: m.model.clone(),
                         reasoning_effort: m.reasoning_effort.clone(),
                         execution_prompt: m.execution_prompt.clone(),
+                        role_template_id: m.role_template_id.clone(),
+                        skills: m.skills.clone(),
                         tool_policy: m.tool_policy.clone(),
                     });
                 }
@@ -1241,6 +1254,9 @@ impl TeamEngine {
                     provider: input.provider,
                     model: input.model,
                     reasoning_effort: input.reasoning_effort,
+                    execution_prompt: input.execution_prompt,
+                    role_template_id: input.role_template_id,
+                    skills: Some(input.skills),
                     tool_policy: input.tool_policy,
                 });
             }
@@ -1258,6 +1274,8 @@ impl TeamEngine {
                 model: input.model,
                 reasoning_effort: input.reasoning_effort,
                 execution_prompt: input.execution_prompt,
+                role_template_id: input.role_template_id,
+                skills: input.skills,
                 tool_policy: input.tool_policy,
             },
             input.captain_provider.as_deref(),
@@ -2228,7 +2246,10 @@ impl TeamEngine {
                             model: member.model.clone(),
                             reasoning_effort: member.reasoning_effort.clone(),
                             execution_prompt: member.execution_prompt.clone(),
-                            tool_filter: member.tool_filter.clone(),
+                            role_template_id: member.role_template_id.clone(),
+                    skills: member.skills.clone(),
+                    route_explicit: member.route_explicit.clone(),
+                                                tool_filter: member.tool_filter.clone(),
                             subagent_id: member.id.clone(),
                             task_id: input.task_id,
                             attempt_id: input.attempt_id,
@@ -2506,9 +2527,23 @@ impl TeamEngine {
         let is_halted = team.is_halted();
         let is_staged = team.is_staged();
 
+        // Validate roleTemplateId syntax before touching state (fail closed).
+        let new_template_id = match input.role_template_id.as_deref().map(str::trim) {
+            Some(raw) if !raw.is_empty() => Some(validate_role_template_id(raw)?),
+            _ => None,
+        };
+        let new_skills = input.skills.as_ref().map(|list| normalize_member_skills(list));
+
         let member = team
             .find_member_mut(name)
             .ok_or_else(|| TeamsError::MemberNotFound(name.to_string()))?;
+        let legacy_provenance = member.route_explicit.clone().unwrap_or(RouteProvenance {
+            provider: member.provider.is_some(),
+            model: member.model.is_some(),
+            reasoning_effort: member.reasoning_effort.is_some(),
+            execution_prompt: member.execution_prompt.is_some(),
+        });
+        let mut provenance = legacy_provenance;
 
         // If a previous subagent handle existed and the member is being reconfigured, cancel it if
         // still working and clear `id` so the next launch binds cleanly to the new model/effort.
@@ -2528,27 +2563,51 @@ impl TeamEngine {
         if let Some(prov) = input.provider {
             let trimmed = prov.trim();
             member.provider = if trimmed.is_empty() {
+                provenance.provider = false;
                 None
             } else {
+                provenance.provider = true;
                 Some(trimmed.to_string())
             };
         }
         if let Some(mod_id) = input.model {
             let trimmed = mod_id.trim();
             member.model = if trimmed.is_empty() {
+                provenance.model = false;
                 None
             } else {
+                provenance.model = true;
                 Some(trimmed.to_string())
             };
         }
         if let Some(eff) = input.reasoning_effort {
             let trimmed = eff.trim();
-            member.reasoning_effort = if trimmed.is_empty() || trimmed == "default" {
-                None
+            if trimmed.is_empty() || trimmed == "default" {
+                provenance.reasoning_effort = false;
+                member.reasoning_effort = None;
             } else {
-                Some(trimmed.to_string())
-            };
+                provenance.reasoning_effort = true;
+                member.reasoning_effort = Some(trimmed.to_string());
+            }
         }
+        if let Some(prompt) = input.execution_prompt {
+            let trimmed = prompt.trim();
+            if trimmed.is_empty() {
+                provenance.execution_prompt = false;
+                member.execution_prompt = None;
+            } else {
+                provenance.execution_prompt = true;
+                member.execution_prompt = Some(trimmed.to_string());
+            }
+        }
+        if input.role_template_id.is_some() {
+            member.role_template_id = new_template_id;
+        }
+        if let Some(skills) = new_skills {
+            member.skills = skills;
+        }
+        member.route_explicit = Some(provenance);
+        member.effective_route = None;
         if let Some(pid) = resolved_policy_opt {
             member.tool_policy = Some(pid);
             member.tool_filter = resolved_filter_opt;
@@ -2796,6 +2855,19 @@ impl TeamEngine {
 
         let explicit_provider = input.provider.filter(|s| !s.trim().is_empty());
         let explicit_model = input.model.filter(|s| !s.trim().is_empty());
+        let explicit_provider_flag = explicit_provider.is_some();
+        let explicit_model_flag = explicit_model.is_some();
+        let explicit_prompt = input
+            .execution_prompt
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let role_template_id = match input.role_template_id.as_deref().map(str::trim) {
+            Some(raw) if !raw.is_empty() => Some(validate_role_template_id(raw)?),
+            _ => None,
+        };
+        let skills = normalize_member_skills(&input.skills);
 
         let changed_route = explicit_provider.is_some() || explicit_model.is_some();
         let resolved_provider = explicit_provider
@@ -2806,6 +2878,12 @@ impl TeamEngine {
             .or_else(|| captain_model.map(ToString::to_string));
 
         // Inherit captain reasoning effort only when keeping the captain's route.
+        let explicit_effort = input
+            .reasoning_effort
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "default")
+            .map(ToString::to_string);
         let resolved_effort = match input.reasoning_effort.as_deref().map(str::trim) {
             Some("default" | "") => None,
             Some(explicit) => Some(explicit.to_string()),
@@ -2817,6 +2895,12 @@ impl TeamEngine {
                 }
             }
         };
+        let route_explicit = Some(RouteProvenance {
+            provider: explicit_provider_flag,
+            model: explicit_model_flag,
+            reasoning_effort: explicit_effort.is_some(),
+            execution_prompt: explicit_prompt.is_some(),
+        });
 
         let (tool_policy, tool_filter) = match input.tool_policy.as_deref().map(str::trim) {
             Some(pid) if !pid.is_empty() => {
@@ -2840,9 +2924,11 @@ impl TeamEngine {
             provider: resolved_provider,
             model: resolved_model,
             reasoning_effort: resolved_effort,
-            execution_prompt: input
-                .execution_prompt
-                .or_else(|| self.config.execution_prompt.clone()),
+            execution_prompt: explicit_prompt.or_else(|| self.config.execution_prompt.clone()),
+            role_template_id,
+            skills,
+            route_explicit,
+            effective_route: None,
             fallback: self.config.fallback.clone(),
             active_provider: None,
             active_model: None,
@@ -3058,7 +3144,10 @@ impl TeamEngine {
             model: member.model.clone(),
             reasoning_effort: member.reasoning_effort.clone(),
             execution_prompt: member.execution_prompt.clone(),
-            tool_filter: member.tool_filter.clone(),
+            role_template_id: member.role_template_id.clone(),
+                    skills: member.skills.clone(),
+                    route_explicit: member.route_explicit.clone(),
+                                tool_filter: member.tool_filter.clone(),
             subagent_id,
             task_id: Some(open_task.id.clone()),
             attempt_id: Some(attempt_id.clone()),
@@ -3168,6 +3257,33 @@ fn build_spawn_directives(team: &mut TeamState) -> Vec<EngineDirective> {
     orders
 }
 
+fn validate_role_template_id(raw: &str) -> Result<String> {
+    let bytes = raw.as_bytes();
+    let valid = (2..=64).contains(&bytes.len())
+        && (bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())
+        && bytes[1..]
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-'));
+    if valid {
+        Ok(raw.to_string())
+    } else {
+        Err(TeamsError::InvalidInput(format!(
+            "invalid roleTemplateId '{raw}' (expected [a-z0-9][a-z0-9._-]{{1,63}})"
+        )))
+    }
+}
+
+fn normalize_member_skills(raw: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for item in raw {
+        let trimmed = item.trim();
+        if !trimmed.is_empty() && !out.iter().any(|s| s == trimmed) {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
+}
+
 fn spawn_directive_for(team: &TeamState, member: &TeamMember) -> EngineDirective {
     let role = member
         .role
@@ -3187,7 +3303,10 @@ fn spawn_directive_for(team: &TeamState, member: &TeamMember) -> EngineDirective
         model: member.model.clone(),
         reasoning_effort: member.reasoning_effort.clone(),
         execution_prompt: member.execution_prompt.clone(),
-        tool_filter: member.tool_filter.clone(),
+        role_template_id: member.role_template_id.clone(),
+                    skills: member.skills.clone(),
+                    route_explicit: member.route_explicit.clone(),
+                            tool_filter: member.tool_filter.clone(),
         task_id: None,
         attempt_id: None,
         run_id: None,
