@@ -2225,10 +2225,13 @@ class SubagentBridge:
                 continue
         list_fn = getattr(lifecycle, "list", None)
         if not callable(list_fn):
-            _log.warning(
-                "Boot recovery deferred: subagent_lifecycle has no list(); inventory unreliable"
-            )
-            return None
+            if not getattr(self, "_logged_no_lifecycle_list", False):
+                self._logged_no_lifecycle_list = True
+                _log.info(
+                    "subagent_lifecycle has no list(); using in-process tracked handles for recovery (%d active)",
+                    len(live),
+                )
+            return sorted(live)
         try:
             items = list_fn()
             if items is None:

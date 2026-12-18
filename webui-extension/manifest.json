@@ -7,7 +7,7 @@
     "assets/artwork.js?v=32",
     "assets/dag-renderer.js?v=32",
     "assets/plan-editor.js?v=32",
-    "assets/agent-teams.js?v=32"
+    "assets/agent-teams.js?v=33"
   ],
   "stylesheets": [
     "assets/agent-teams.css?v=32"

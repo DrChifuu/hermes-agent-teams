@@ -2883,7 +2883,12 @@
       (t) => !t.halted && t.phase !== 'staged' && !isTeamFinished(t)
     );
     const fast = hasRunning || (uiState.open && uiState.tab === 'live');
-    const baseDelay = document.hidden ? 10000 : fast ? 1500 : uiState.open ? 4000 : 3000;
+    const sseOpen = Boolean(uiState.sse && uiState.sse.readyState === 1);
+    const baseDelay = document.hidden
+      ? 15000
+      : sseOpen
+        ? (fast ? 3000 : uiState.open ? 10000 : 12000)
+        : (fast ? 2000 : 5000);
     // Backoff while the transport is down (max 15 s). Keeps <= 2 req/s in every state (P2-4).
     const retryDelay =
       uiState.connection === 'offline'
